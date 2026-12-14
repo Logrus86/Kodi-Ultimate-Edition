@@ -1,5 +1,5 @@
 /*
- *  Copyright (C) 2016-2018 Team Kodi
+ *  Copyright (C) 2016-2026 Team Kodi
  *  This file is part of Kodi - https://kodi.tv
  *
  *  SPDX-License-Identifier: GPL-2.0-or-later
@@ -13,21 +13,42 @@
 #include "PVROperations.h"
 #include "ServiceBroker.h"
 #include "Util.h"
+#include "VideoLibrarySetSourceContent.h"
+#include "addons/AddonManager.h"
+#include "addons/Scraper.h"
+#include "addons/addoninfo/AddonInfo.h"
 #include "imagefiles/ImageFileURL.h"
 #include "messaging/ApplicationMessenger.h"
+#include "utils/ArtTypes.h"
+#include "utils/ItemProperties.h"
 #include "utils/SortUtils.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
 #include "utils/Variant.h"
 #include "video/VideoDatabase.h"
+#include "video/VideoDbPaths.h"
 #include "video/VideoDbUrl.h"
+#include "video/VideoLibrary.h"
 #include "video/VideoLibraryQueue.h"
 
+#include <algorithm>
 #include <memory>
+#include <string>
+#include <vector>
 
 using namespace JSONRPC;
 
-JSONRPC_STATUS CVideoLibrary::GetMovies(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+namespace
+{
+// A last played date can only be cleared from an item that ends up unwatched
+bool ClearsLastPlayed(const CVariant& parameterObject)
+{
+  const CVariant& lastPlayed = parameterObject["lastplayed"];
+  return lastPlayed.isString() && lastPlayed.empty();
+}
+} // unnamed namespace
+
+JSONRPC_STATUS CVideoLibrary::GetMovies(const CVariant& parameterObject, CVariant& result)
 {
   CVideoDatabase videodatabase;
   if (!videodatabase.Open())
@@ -39,7 +60,7 @@ JSONRPC_STATUS CVideoLibrary::GetMovies(const std::string &method, ITransportLay
     return InvalidParams;
 
   CVideoDbUrl videoUrl;
-  if (!videoUrl.FromString("videodb://movies/titles/"))
+  if (!videoUrl.FromString(KODI::VIDEO::DB_PATH::MOVIE_TITLES))
     return InternalError;
 
   int genreID = -1, year = -1, setID = 0;
@@ -78,13 +99,13 @@ JSONRPC_STATUS CVideoLibrary::GetMovies(const std::string &method, ITransportLay
     setID = 0;
 
   CFileItemList items;
-  if (!videodatabase.GetMoviesNav(videoUrl.ToString(), items, genreID, year, -1, -1, -1, -1, setID, -1, sorting, RequiresAdditionalDetails(MediaTypeMovie, parameterObject)))
+  if (!videodatabase.GetMoviesNav(videoUrl.ToString(), items, genreID, year, -1, -1, -1, -1, setID, -1, sorting, RequiresAdditionalDetails(KODI::MEDIA::TYPE::MOVIE, parameterObject)))
     return InvalidParams;
 
   return HandleItems("movieid", "movies", items, parameterObject, result, false);
 }
 
-JSONRPC_STATUS CVideoLibrary::GetMovieDetails(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::GetMovieDetails(const CVariant& parameterObject, CVariant& result)
 {
   int id = (int)parameterObject["movieid"].asInteger();
 
@@ -94,30 +115,30 @@ JSONRPC_STATUS CVideoLibrary::GetMovieDetails(const std::string &method, ITransp
 
   CVideoInfoTag infos;
   if (!videodatabase.GetMovieInfo("", infos, id, -1, //! @todo API support for video version id
-                                  -1, RequiresAdditionalDetails(MediaTypeMovie, parameterObject)) ||
+                                  -1, RequiresAdditionalDetails(KODI::MEDIA::TYPE::MOVIE, parameterObject)) ||
       infos.m_iDbId <= 0)
-    return InvalidParams;
+    return NotFound;
 
   HandleFileItem("movieid", true, "moviedetails", std::make_shared<CFileItem>(infos),
                  parameterObject, parameterObject["properties"], result, false);
   return OK;
 }
 
-JSONRPC_STATUS CVideoLibrary::GetMovieSets(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::GetMovieSets(const CVariant& parameterObject, CVariant& result)
 {
   CVideoDatabase videodatabase;
   if (!videodatabase.Open())
     return InternalError;
 
   CFileItemList items;
-  if (!videodatabase.GetSetsNav("videodb://movies/sets/", items, VideoDbContentType::MOVIES))
+  if (!videodatabase.GetSetsNav(KODI::VIDEO::DB_PATH::MOVIE_SETS, items, VideoDbContentType::MOVIES))
     return InternalError;
 
   HandleFileItemList("setid", false, "sets", items, parameterObject, result);
   return OK;
 }
 
-JSONRPC_STATUS CVideoLibrary::GetMovieSetDetails(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::GetMovieSetDetails(const CVariant& parameterObject, CVariant& result)
 {
   int id = (int)parameterObject["setid"].asInteger();
 
@@ -128,20 +149,21 @@ JSONRPC_STATUS CVideoLibrary::GetMovieSetDetails(const std::string &method, ITra
   // Get movie set details
   CVideoInfoTag infos;
   if (!videodatabase.GetSetInfo(id, infos) || infos.m_iDbId <= 0)
-    return InvalidParams;
+    return NotFound;
 
   HandleFileItem("setid", false, "setdetails", std::make_shared<CFileItem>(infos), parameterObject,
                  parameterObject["properties"], result, false);
 
   // Get movies from the set
   CFileItemList items;
-  if (!videodatabase.GetMoviesNav("videodb://movies/titles/", items, -1, -1, -1, -1, -1, -1, id, -1, SortDescription(), RequiresAdditionalDetails(MediaTypeMovie, parameterObject["movies"])))
+  if (!videodatabase.GetMoviesNav(
+          KODI::VIDEO::DB_PATH::MOVIE_TITLES, items, -1, -1, -1, -1, -1, -1, id, -1, SortDescription(), RequiresAdditionalDetails(KODI::MEDIA::TYPE::MOVIE, parameterObject["movies"])))
     return InternalError;
 
   return HandleItems("movieid", "movies", items, parameterObject["movies"], result["setdetails"], true);
 }
 
-JSONRPC_STATUS CVideoLibrary::GetTVShows(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::GetTVShows(const CVariant& parameterObject, CVariant& result)
 {
   CVideoDatabase videodatabase;
   if (!videodatabase.Open())
@@ -153,7 +175,7 @@ JSONRPC_STATUS CVideoLibrary::GetTVShows(const std::string &method, ITransportLa
     return InvalidParams;
 
   CVideoDbUrl videoUrl;
-  if (!videoUrl.FromString("videodb://tvshows/titles/"))
+  if (!videoUrl.FromString(KODI::VIDEO::DB_PATH::TVSHOW_TITLES))
     return InternalError;
 
   const CVariant &filter = parameterObject["filter"];
@@ -180,13 +202,13 @@ JSONRPC_STATUS CVideoLibrary::GetTVShows(const std::string &method, ITransportLa
 
   CFileItemList items;
   CDatabase::Filter nofilter;
-  if (!videodatabase.GetTvShowsByWhere(videoUrl.ToString(), nofilter, items, sorting, RequiresAdditionalDetails(MediaTypeTvShow, parameterObject)))
+  if (!videodatabase.GetTvShowsByWhere(videoUrl.ToString(), nofilter, items, sorting, RequiresAdditionalDetails(KODI::MEDIA::TYPE::TV_SHOW, parameterObject)))
     return InvalidParams;
 
   return HandleItems("tvshowid", "tvshows", items, parameterObject, result, false);
 }
 
-JSONRPC_STATUS CVideoLibrary::GetTVShowDetails(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::GetTVShowDetails(const CVariant& parameterObject, CVariant& result)
 {
   CVideoDatabase videodatabase;
   if (!videodatabase.Open())
@@ -196,15 +218,15 @@ JSONRPC_STATUS CVideoLibrary::GetTVShowDetails(const std::string &method, ITrans
 
   CFileItemPtr fileItem(new CFileItem());
   CVideoInfoTag infos;
-  if (!videodatabase.GetTvShowInfo("", infos, id, fileItem.get(), RequiresAdditionalDetails(MediaTypeTvShow, parameterObject)) || infos.m_iDbId <= 0)
-    return InvalidParams;
+  if (!videodatabase.GetTvShowInfo("", infos, id, fileItem.get(), RequiresAdditionalDetails(KODI::MEDIA::TYPE::TV_SHOW, parameterObject)) || infos.m_iDbId <= 0)
+    return NotFound;
 
   fileItem->SetFromVideoInfoTag(infos);
   HandleFileItem("tvshowid", true, "tvshowdetails", fileItem, parameterObject, parameterObject["properties"], result, false);
   return OK;
 }
 
-JSONRPC_STATUS CVideoLibrary::GetSeasons(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::GetSeasons(const CVariant& parameterObject, CVariant& result)
 {
   CVideoDatabase videodatabase;
   if (!videodatabase.Open())
@@ -212,7 +234,7 @@ JSONRPC_STATUS CVideoLibrary::GetSeasons(const std::string &method, ITransportLa
 
   int tvshowID = (int)parameterObject["tvshowid"].asInteger();
 
-  std::string strPath = StringUtils::Format("videodb://tvshows/titles/{}/", tvshowID);
+  std::string strPath = StringUtils::Format("{}{}/", KODI::VIDEO::DB_PATH::TVSHOW_TITLES, tvshowID);
   CFileItemList items;
   if (!videodatabase.GetSeasonsNav(strPath, items, -1, -1, -1, -1, tvshowID, false))
     return InternalError;
@@ -221,7 +243,7 @@ JSONRPC_STATUS CVideoLibrary::GetSeasons(const std::string &method, ITransportLa
   return OK;
 }
 
-JSONRPC_STATUS CVideoLibrary::GetSeasonDetails(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::GetSeasonDetails(const CVariant& parameterObject, CVariant& result)
 {
   CVideoDatabase videodatabase;
   if (!videodatabase.Open())
@@ -232,14 +254,14 @@ JSONRPC_STATUS CVideoLibrary::GetSeasonDetails(const std::string &method, ITrans
   CVideoInfoTag infos;
   if (!videodatabase.GetSeasonInfo(id, infos) ||
       infos.m_iDbId <= 0 || infos.m_iIdShow <= 0)
-    return InvalidParams;
+    return NotFound;
 
   CFileItemPtr pItem = std::make_shared<CFileItem>(infos);
   HandleFileItem("seasonid", false, "seasondetails", pItem, parameterObject, parameterObject["properties"], result, false);
   return OK;
 }
 
-JSONRPC_STATUS CVideoLibrary::GetEpisodes(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::GetEpisodes(const CVariant& parameterObject, CVariant& result)
 {
   CVideoDatabase videodatabase;
   if (!videodatabase.Open())
@@ -253,7 +275,7 @@ JSONRPC_STATUS CVideoLibrary::GetEpisodes(const std::string &method, ITransportL
   int tvshowID = (int)parameterObject["tvshowid"].asInteger();
   int season   = (int)parameterObject["season"].asInteger();
 
-  std::string strPath = StringUtils::Format("videodb://tvshows/titles/{}/{}/", tvshowID, season);
+  std::string strPath = StringUtils::Format("{}{}/{}/", KODI::VIDEO::DB_PATH::TVSHOW_TITLES, tvshowID, season);
 
   CVideoDbUrl videoUrl;
   if (!videoUrl.FromString(strPath))
@@ -290,13 +312,15 @@ JSONRPC_STATUS CVideoLibrary::GetEpisodes(const std::string &method, ITransportL
   }
 
   CFileItemList items;
-  if (!videodatabase.GetEpisodesByWhere(videoUrl.ToString(), CDatabase::Filter(), items, false, sorting, RequiresAdditionalDetails(MediaTypeEpisode, parameterObject)))
+  if (!videodatabase.GetEpisodesByWhere(
+          videoUrl.ToString(), CDatabase::Filter(), items, sorting,
+          RequiresAdditionalDetails(KODI::MEDIA::TYPE::EPISODE, parameterObject)))
     return InvalidParams;
 
   return HandleItems("episodeid", "episodes", items, parameterObject, result, false);
 }
 
-JSONRPC_STATUS CVideoLibrary::GetEpisodeDetails(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::GetEpisodeDetails(const CVariant& parameterObject, CVariant& result)
 {
   CVideoDatabase videodatabase;
   if (!videodatabase.Open())
@@ -305,8 +329,8 @@ JSONRPC_STATUS CVideoLibrary::GetEpisodeDetails(const std::string &method, ITran
   int id = (int)parameterObject["episodeid"].asInteger();
 
   CVideoInfoTag infos;
-  if (!videodatabase.GetEpisodeInfo("", infos, id, RequiresAdditionalDetails(MediaTypeEpisode, parameterObject)) || infos.m_iDbId <= 0)
-    return InvalidParams;
+  if (!videodatabase.GetEpisodeInfo("", infos, id, RequiresAdditionalDetails(KODI::MEDIA::TYPE::EPISODE, parameterObject)) || infos.m_iDbId <= 0)
+    return NotFound;
 
   CFileItemPtr pItem = std::make_shared<CFileItem>(infos);
   // We need to set the correct base path to get the valid fanart
@@ -315,14 +339,14 @@ JSONRPC_STATUS CVideoLibrary::GetEpisodeDetails(const std::string &method, ITran
     tvshowid = videodatabase.GetTvShowForEpisode(id);
 
   std::string basePath =
-      StringUtils::Format("videodb://tvshows/titles/{}/{}/{}", tvshowid, infos.m_iSeason, id);
+      StringUtils::Format("{}{}/{}/{}", KODI::VIDEO::DB_PATH::TVSHOW_TITLES, tvshowid, infos.m_iSeason, id);
   pItem->SetPath(basePath);
 
   HandleFileItem("episodeid", true, "episodedetails", pItem, parameterObject, parameterObject["properties"], result, false);
   return OK;
 }
 
-JSONRPC_STATUS CVideoLibrary::GetMusicVideos(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::GetMusicVideos(const CVariant& parameterObject, CVariant& result)
 {
   CVideoDatabase videodatabase;
   if (!videodatabase.Open())
@@ -334,7 +358,7 @@ JSONRPC_STATUS CVideoLibrary::GetMusicVideos(const std::string &method, ITranspo
     return InvalidParams;
 
   CVideoDbUrl videoUrl;
-  if (!videoUrl.FromString("videodb://musicvideos/titles/"))
+  if (!videoUrl.FromString(KODI::VIDEO::DB_PATH::MUSICVIDEO_TITLES))
     return InternalError;
 
   int genreID = -1, year = -1;
@@ -363,13 +387,14 @@ JSONRPC_STATUS CVideoLibrary::GetMusicVideos(const std::string &method, ITranspo
   }
 
   CFileItemList items;
-  if (!videodatabase.GetMusicVideosNav(videoUrl.ToString(), items, genreID, year, -1, -1, -1, -1, -1, sorting, RequiresAdditionalDetails(MediaTypeMusicVideo, parameterObject)))
+  if (!videodatabase.GetMusicVideosNav(videoUrl.ToString(), items, genreID, year, -1, -1, -1, -1, -1, sorting, RequiresAdditionalDetails(KODI::MEDIA::TYPE::MUSIC_VIDEO, parameterObject)))
     return InternalError;
 
   return HandleItems("musicvideoid", "musicvideos", items, parameterObject, result, false);
 }
 
-JSONRPC_STATUS CVideoLibrary::GetMusicVideoDetails(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::GetMusicVideoDetails(const CVariant& parameterObject,
+                                                   CVariant& result)
 {
   CVideoDatabase videodatabase;
   if (!videodatabase.Open())
@@ -378,54 +403,64 @@ JSONRPC_STATUS CVideoLibrary::GetMusicVideoDetails(const std::string &method, IT
   int id = (int)parameterObject["musicvideoid"].asInteger();
 
   CVideoInfoTag infos;
-  if (!videodatabase.GetMusicVideoInfo("", infos, id, RequiresAdditionalDetails(MediaTypeMusicVideo, parameterObject)) || infos.m_iDbId <= 0)
-    return InvalidParams;
+  if (!videodatabase.GetMusicVideoInfo("", infos, id, RequiresAdditionalDetails(KODI::MEDIA::TYPE::MUSIC_VIDEO, parameterObject)) || infos.m_iDbId <= 0)
+    return NotFound;
 
   HandleFileItem("musicvideoid", true, "musicvideodetails", std::make_shared<CFileItem>(infos),
                  parameterObject, parameterObject["properties"], result, false);
   return OK;
 }
 
-JSONRPC_STATUS CVideoLibrary::GetRecentlyAddedMovies(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::GetRecentlyAddedMovies(const CVariant& parameterObject,
+                                                     CVariant& result)
 {
   CVideoDatabase videodatabase;
   if (!videodatabase.Open())
     return InternalError;
 
   CFileItemList items;
-  if (!videodatabase.GetRecentlyAddedMoviesNav("videodb://recentlyaddedmovies/", items, 0, RequiresAdditionalDetails(MediaTypeMovie, parameterObject)))
+  if (!videodatabase.GetRecentlyAdded(
+          KODI::MEDIA::TYPE::MOVIE, items, 0,
+          RequiresAdditionalDetails(KODI::MEDIA::TYPE::MOVIE, parameterObject)))
     return InternalError;
 
   return HandleItems("movieid", "movies", items, parameterObject, result, true);
 }
 
-JSONRPC_STATUS CVideoLibrary::GetRecentlyAddedEpisodes(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::GetRecentlyAddedEpisodes(const CVariant& parameterObject,
+                                                       CVariant& result)
 {
   CVideoDatabase videodatabase;
   if (!videodatabase.Open())
     return InternalError;
 
   CFileItemList items;
-  if (!videodatabase.GetRecentlyAddedEpisodesNav("videodb://recentlyaddedepisodes/", items, 0, RequiresAdditionalDetails(MediaTypeEpisode, parameterObject)))
+  if (!videodatabase.GetRecentlyAdded(
+          KODI::MEDIA::TYPE::EPISODE, items, 0,
+          RequiresAdditionalDetails(KODI::MEDIA::TYPE::EPISODE, parameterObject)))
     return InternalError;
 
   return HandleItems("episodeid", "episodes", items, parameterObject, result, true);
 }
 
-JSONRPC_STATUS CVideoLibrary::GetRecentlyAddedMusicVideos(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::GetRecentlyAddedMusicVideos(const CVariant& parameterObject,
+                                                          CVariant& result)
 {
   CVideoDatabase videodatabase;
   if (!videodatabase.Open())
     return InternalError;
 
   CFileItemList items;
-  if (!videodatabase.GetRecentlyAddedMusicVideosNav("videodb://recentlyaddedmusicvideos/", items, 0, RequiresAdditionalDetails(MediaTypeMusicVideo, parameterObject)))
+  if (!videodatabase.GetRecentlyAdded(
+          KODI::MEDIA::TYPE::MUSIC_VIDEO, items, 0,
+          RequiresAdditionalDetails(KODI::MEDIA::TYPE::MUSIC_VIDEO, parameterObject)))
     return InternalError;
 
   return HandleItems("musicvideoid", "musicvideos", items, parameterObject, result, true);
 }
 
-JSONRPC_STATUS CVideoLibrary::GetInProgressTVShows(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::GetInProgressTVShows(const CVariant& parameterObject,
+                                                   CVariant& result)
 {
   CVideoDatabase videodatabase;
   if (!videodatabase.Open())
@@ -433,44 +468,40 @@ JSONRPC_STATUS CVideoLibrary::GetInProgressTVShows(const std::string &method, IT
 
   CFileItemList items;
   if (!videodatabase.GetInProgressTvShowsNav(
-          "videodb://inprogresstvshows/", items,
-          RequiresAdditionalDetails(MediaTypeTvShow, parameterObject)))
+          KODI::VIDEO::DB_PATH::INPROGRESS_TVSHOWS, items,
+          RequiresAdditionalDetails(KODI::MEDIA::TYPE::TV_SHOW, parameterObject)))
     return InternalError;
 
   return HandleItems("tvshowid", "tvshows", items, parameterObject, result, false);
 }
 
-JSONRPC_STATUS CVideoLibrary::GetGenres(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::GetGenres(const CVariant& parameterObject, CVariant& result)
 {
   std::string media = parameterObject["type"].asString();
   StringUtils::ToLower(media);
   VideoDbContentType idContent = VideoDbContentType::UNKNOWN;
 
-  std::string strPath = "videodb://";
+  std::string strPath = KODI::VIDEO::DB_PATH::ROOT;
   /* select which video content to get genres from*/
-  if (media == MediaTypeMovie)
+  if (media == KODI::MEDIA::NameOf(KODI::MEDIA::TYPE::MOVIE))
   {
     idContent = VideoDbContentType::MOVIES;
     strPath += "movies";
   }
-  else if (media == MediaTypeTvShow)
+  else if (media == KODI::MEDIA::NameOf(KODI::MEDIA::TYPE::TV_SHOW))
   {
     idContent = VideoDbContentType::TVSHOWS;
     strPath += "tvshows";
   }
-  else if (media == MediaTypeMusicVideo)
+  else if (media == KODI::MEDIA::NameOf(KODI::MEDIA::TYPE::MUSIC_VIDEO))
   {
     idContent = VideoDbContentType::MUSICVIDEOS;
     strPath += "musicvideos";
   }
   strPath += "/genres/";
 
-  CVideoDatabase videodatabase;
-  if (!videodatabase.Open())
-    return InternalError;
-
   CFileItemList items;
-  if (!videodatabase.GetGenresNav(strPath, items, idContent))
+  if (!KODI::VIDEO::LIBRARY::GetGenresNav(strPath, items, idContent))
     return InternalError;
 
   /* need to set strTitle in each item*/
@@ -481,37 +512,33 @@ JSONRPC_STATUS CVideoLibrary::GetGenres(const std::string &method, ITransportLay
   return OK;
 }
 
-JSONRPC_STATUS CVideoLibrary::GetTags(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::GetTags(const CVariant& parameterObject, CVariant& result)
 {
   std::string media = parameterObject["type"].asString();
   StringUtils::ToLower(media);
   VideoDbContentType idContent = VideoDbContentType::UNKNOWN;
 
-  std::string strPath = "videodb://";
+  std::string strPath = KODI::VIDEO::DB_PATH::ROOT;
   /* select which video content to get tags from*/
-  if (media == MediaTypeMovie)
+  if (media == KODI::MEDIA::NameOf(KODI::MEDIA::TYPE::MOVIE))
   {
     idContent = VideoDbContentType::MOVIES;
     strPath += "movies";
   }
-  else if (media == MediaTypeTvShow)
+  else if (media == KODI::MEDIA::NameOf(KODI::MEDIA::TYPE::TV_SHOW))
   {
     idContent = VideoDbContentType::TVSHOWS;
     strPath += "tvshows";
   }
-  else if (media == MediaTypeMusicVideo)
+  else if (media == KODI::MEDIA::NameOf(KODI::MEDIA::TYPE::MUSIC_VIDEO))
   {
     idContent = VideoDbContentType::MUSICVIDEOS;
     strPath += "musicvideos";
   }
   strPath += "/tags/";
 
-  CVideoDatabase videodatabase;
-  if (!videodatabase.Open())
-    return InternalError;
-
   CFileItemList items;
-  if (!videodatabase.GetTagsNav(strPath, items, idContent))
+  if (!KODI::VIDEO::LIBRARY::GetTagsNav(strPath, items, idContent))
     return InternalError;
 
   /* need to set strTitle in each item*/
@@ -524,19 +551,20 @@ JSONRPC_STATUS CVideoLibrary::GetTags(const std::string &method, ITransportLayer
 
 namespace
 {
-  const std::map<std::string, std::string> mediaIDTypes = {
-    {"episodeid", MediaTypeEpisode},
-    {"tvshowid", MediaTypeTvShow},
-    {"seasonid", MediaTypeSeason},
-    {"movieid", MediaTypeMovie},
-    {"setid", MediaTypeVideoCollection},
-    {"musicvideoid", MediaTypeMusicVideo},
+  const std::map<std::string, KODI::MEDIA::TYPE> mediaIDTypes = {
+    {"episodeid", KODI::MEDIA::TYPE::EPISODE},
+    {"tvshowid", KODI::MEDIA::TYPE::TV_SHOW},
+    {"seasonid", KODI::MEDIA::TYPE::SEASON},
+    {"movieid", KODI::MEDIA::TYPE::MOVIE},
+    {"setid", KODI::MEDIA::TYPE::VIDEO_COLLECTION},
+    {"musicvideoid", KODI::MEDIA::TYPE::MUSIC_VIDEO},
   };
 }
 
-JSONRPC_STATUS CVideoLibrary::GetAvailableArtTypes(const std::string& method, ITransportLayer* transport, IClient* client, const CVariant& parameterObject, CVariant& result)
+JSONRPC_STATUS CVideoLibrary::GetAvailableArtTypes(const CVariant& parameterObject,
+                                                   CVariant& result)
 {
-  std::string mediaType;
+  KODI::MEDIA::TYPE mediaType{KODI::MEDIA::TYPE::NONE};
   int mediaID = -1;
   for (const auto& mediaIDType : mediaIDTypes) {
     if (parameterObject["item"].isMember(mediaIDType.first))
@@ -564,9 +592,9 @@ JSONRPC_STATUS CVideoLibrary::GetAvailableArtTypes(const std::string& method, IT
   return OK;
 }
 
-JSONRPC_STATUS CVideoLibrary::GetAvailableArt(const std::string& method, ITransportLayer* transport, IClient* client, const CVariant& parameterObject, CVariant& result)
+JSONRPC_STATUS CVideoLibrary::GetAvailableArt(const CVariant& parameterObject, CVariant& result)
 {
-  std::string mediaType;
+  KODI::MEDIA::TYPE mediaType{KODI::MEDIA::TYPE::NONE};
   int mediaID = -1;
   for (const auto& mediaIDType : mediaIDTypes) {
     if (parameterObject["item"].isMember(mediaIDType.first))
@@ -602,7 +630,7 @@ JSONRPC_STATUS CVideoLibrary::GetAvailableArt(const std::string& method, ITransp
   return OK;
 }
 
-JSONRPC_STATUS CVideoLibrary::SetMovieDetails(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::SetMovieDetails(const CVariant& parameterObject, CVariant& result)
 {
   int id = (int)parameterObject["movieid"].asInteger();
 
@@ -613,7 +641,7 @@ JSONRPC_STATUS CVideoLibrary::SetMovieDetails(const std::string &method, ITransp
   CVideoInfoTag infos;
   if (!videodatabase.GetMovieInfo("", infos, id, -1) || //! @todo API support for video version id)
       infos.m_iDbId <= 0)
-    return InvalidParams;
+    return NotFound;
 
   // get artwork
   KODI::ART::Artwork artwork;
@@ -625,11 +653,13 @@ JSONRPC_STATUS CVideoLibrary::SetMovieDetails(const std::string &method, ITransp
   std::set<std::string, std::less<>> removedArtwork;
   std::set<std::string, std::less<>> updatedDetails;
   UpdateVideoTag(parameterObject, infos, artwork, removedArtwork, updatedDetails);
+  if (ClearsLastPlayed(parameterObject) && infos.GetPlayCount() > 0)
+    return InvalidParams;
 
   if (videodatabase.UpdateDetailsForMovie(id, infos, artwork, updatedDetails) <= 0)
     return InternalError;
 
-  if (!videodatabase.RemoveArtForItem(infos.m_iDbId, MediaTypeMovie, removedArtwork))
+  if (!videodatabase.RemoveArtForItem(infos.m_iDbId, KODI::MEDIA::TYPE::MOVIE, removedArtwork))
     return InternalError;
 
   if (playcount != infos.GetPlayCount() || lastPlayed != infos.m_lastPlayed)
@@ -646,7 +676,7 @@ JSONRPC_STATUS CVideoLibrary::SetMovieDetails(const std::string &method, ITransp
   return ACK;
 }
 
-JSONRPC_STATUS CVideoLibrary::SetMovieSetDetails(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::SetMovieSetDetails(const CVariant& parameterObject, CVariant& result)
 {
   int id = (int)parameterObject["setid"].asInteger();
 
@@ -659,7 +689,7 @@ JSONRPC_STATUS CVideoLibrary::SetMovieSetDetails(const std::string &method, ITra
   if (infos.m_iDbId <= 0)
   {
     videodatabase.Close();
-    return InvalidParams;
+    return NotFound;
   }
 
   // get artwork
@@ -680,7 +710,7 @@ JSONRPC_STATUS CVideoLibrary::SetMovieSetDetails(const std::string &method, ITra
   return ACK;
 }
 
-JSONRPC_STATUS CVideoLibrary::SetTVShowDetails(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::SetTVShowDetails(const CVariant& parameterObject, CVariant& result)
 {
   int id = (int)parameterObject["tvshowid"].asInteger();
 
@@ -689,8 +719,9 @@ JSONRPC_STATUS CVideoLibrary::SetTVShowDetails(const std::string &method, ITrans
     return InternalError;
 
   CVideoInfoTag infos;
-  if (!videodatabase.GetTvShowInfo("", infos, id) || infos.m_iDbId <= 0)
-    return InvalidParams;
+  CFileItem showItem;
+  if (!videodatabase.GetTvShowInfo("", infos, id, &showItem) || infos.m_iDbId <= 0)
+    return NotFound;
 
   // get artwork
   KODI::ART::Artwork artwork;
@@ -703,21 +734,57 @@ JSONRPC_STATUS CVideoLibrary::SetTVShowDetails(const std::string &method, ITrans
   std::set<std::string, std::less<>> updatedDetails;
   UpdateVideoTag(parameterObject, infos, artwork, removedArtwork, updatedDetails);
 
+  const bool updatePlaycount = ParameterNotNull(parameterObject, "playcount");
+  const bool updateLastplayed = ParameterNotNull(parameterObject, "lastplayed");
+  const bool watched =
+      updatePlaycount
+          ? infos.GetPlayCount() > 0
+          : showItem.GetProperty(KODI::ITEM::PROPERTY::WATCHED_EPISODES).asInteger() > 0;
+  if (ClearsLastPlayed(parameterObject) && watched)
+    return InvalidParams;
+
   // we need to manually remove tags/taglinks for now because they aren't replaced
   // due to scrapers not supporting them
-  videodatabase.RemoveTagsFromItem(id, MediaTypeTvShow);
+  videodatabase.RemoveTagsFromItem(id, KODI::MEDIA::TYPE::TV_SHOW);
 
   if (!videodatabase.UpdateDetailsForTvShow(id, infos, artwork, seasonArt))
     return InternalError;
 
-  if (!videodatabase.RemoveArtForItem(infos.m_iDbId, MediaTypeTvShow, removedArtwork))
+  if (!videodatabase.RemoveArtForItem(infos.m_iDbId, KODI::MEDIA::TYPE::TV_SHOW, removedArtwork))
     return InternalError;
+
+  if (updatePlaycount || updateLastplayed)
+  {
+    // a tvshow has no file row of its own - its playcount is derived from its
+    // episodes, so the new values have to be applied to every episode of the show
+    CVideoDbUrl videoUrl;
+    if (!videoUrl.FromString(StringUtils::Format("videodb://tvshows/titles/{}/-1/", id)))
+      return InternalError;
+    videoUrl.AddOption("tvshowid", id);
+
+    CFileItemList episodes;
+    if (!videodatabase.GetEpisodesByWhere(videoUrl.ToString(), CDatabase::Filter(), episodes))
+      return InternalError;
+
+    videodatabase.BeginTransaction();
+    for (const auto& episode : episodes)
+    {
+      if (!episode->HasVideoInfoTag())
+        continue;
+
+      const auto update = EpisodePlaybackUpdate(infos, updatePlaycount, updateLastplayed,
+                                                *episode->GetVideoInfoTag());
+      if (update)
+        videodatabase.SetPlayCount(*episode, update->playCount, update->lastPlayed);
+    }
+    videodatabase.CommitTransaction();
+  }
 
   CJSONRPCUtils::NotifyItemUpdated();
   return ACK;
 }
 
-JSONRPC_STATUS CVideoLibrary::SetSeasonDetails(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::SetSeasonDetails(const CVariant& parameterObject, CVariant& result)
 {
   int id = (int)parameterObject["seasonid"].asInteger();
 
@@ -730,7 +797,7 @@ JSONRPC_STATUS CVideoLibrary::SetSeasonDetails(const std::string &method, ITrans
   if (infos.m_iDbId <= 0 || infos.m_iIdShow <= 0)
   {
     videodatabase.Close();
-    return InvalidParams;
+    return NotFound;
   }
 
   // get artwork
@@ -746,14 +813,14 @@ JSONRPC_STATUS CVideoLibrary::SetSeasonDetails(const std::string &method, ITrans
   if (videodatabase.SetDetailsForSeason(infos, artwork, infos.m_iIdShow, id) <= 0)
     return InternalError;
 
-  if (!videodatabase.RemoveArtForItem(infos.m_iDbId, MediaTypeSeason, removedArtwork))
+  if (!videodatabase.RemoveArtForItem(infos.m_iDbId, KODI::MEDIA::TYPE::SEASON, removedArtwork))
     return InternalError;
 
   CJSONRPCUtils::NotifyItemUpdated();
   return ACK;
 }
 
-JSONRPC_STATUS CVideoLibrary::SetEpisodeDetails(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::SetEpisodeDetails(const CVariant& parameterObject, CVariant& result)
 {
   int id = (int)parameterObject["episodeid"].asInteger();
 
@@ -766,14 +833,14 @@ JSONRPC_STATUS CVideoLibrary::SetEpisodeDetails(const std::string &method, ITran
   if (infos.m_iDbId <= 0)
   {
     videodatabase.Close();
-    return InvalidParams;
+    return NotFound;
   }
 
   int tvshowid = videodatabase.GetTvShowForEpisode(id);
   if (tvshowid <= 0)
   {
     videodatabase.Close();
-    return InvalidParams;
+    return NotFound;
   }
 
   // get artwork
@@ -786,11 +853,13 @@ JSONRPC_STATUS CVideoLibrary::SetEpisodeDetails(const std::string &method, ITran
   std::set<std::string, std::less<>> removedArtwork;
   std::set<std::string, std::less<>> updatedDetails;
   UpdateVideoTag(parameterObject, infos, artwork, removedArtwork, updatedDetails);
+  if (ClearsLastPlayed(parameterObject) && infos.GetPlayCount() > 0)
+    return InvalidParams;
 
   if (videodatabase.SetDetailsForEpisode(infos, artwork, tvshowid, id) <= 0)
     return InternalError;
 
-  if (!videodatabase.RemoveArtForItem(infos.m_iDbId, MediaTypeEpisode, removedArtwork))
+  if (!videodatabase.RemoveArtForItem(infos.m_iDbId, KODI::MEDIA::TYPE::EPISODE, removedArtwork))
     return InternalError;
 
   if (playcount != infos.GetPlayCount() || lastPlayed != infos.m_lastPlayed)
@@ -807,7 +876,8 @@ JSONRPC_STATUS CVideoLibrary::SetEpisodeDetails(const std::string &method, ITran
   return ACK;
 }
 
-JSONRPC_STATUS CVideoLibrary::SetMusicVideoDetails(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::SetMusicVideoDetails(const CVariant& parameterObject,
+                                                   CVariant& result)
 {
   int id = (int)parameterObject["musicvideoid"].asInteger();
 
@@ -820,7 +890,7 @@ JSONRPC_STATUS CVideoLibrary::SetMusicVideoDetails(const std::string &method, IT
   if (infos.m_iDbId <= 0)
   {
     videodatabase.Close();
-    return InvalidParams;
+    return NotFound;
   }
 
   // get artwork
@@ -833,15 +903,17 @@ JSONRPC_STATUS CVideoLibrary::SetMusicVideoDetails(const std::string &method, IT
   std::set<std::string, std::less<>> removedArtwork;
   std::set<std::string, std::less<>> updatedDetails;
   UpdateVideoTag(parameterObject, infos, artwork, removedArtwork, updatedDetails);
+  if (ClearsLastPlayed(parameterObject) && infos.GetPlayCount() > 0)
+    return InvalidParams;
 
   // we need to manually remove tags/taglinks for now because they aren't replaced
   // due to scrapers not supporting them
-  videodatabase.RemoveTagsFromItem(id, MediaTypeMusicVideo);
+  videodatabase.RemoveTagsFromItem(id, KODI::MEDIA::TYPE::MUSIC_VIDEO);
 
   if (videodatabase.SetDetailsForMusicVideo(infos, artwork, id) <= 0)
     return InternalError;
 
-  if (!videodatabase.RemoveArtForItem(infos.m_iDbId, MediaTypeMusicVideo, removedArtwork))
+  if (!videodatabase.RemoveArtForItem(infos.m_iDbId, KODI::MEDIA::TYPE::MUSIC_VIDEO, removedArtwork))
     return InternalError;
 
   if (playcount != infos.GetPlayCount()|| lastPlayed != infos.m_lastPlayed)
@@ -858,7 +930,7 @@ JSONRPC_STATUS CVideoLibrary::SetMusicVideoDetails(const std::string &method, IT
   return ACK;
 }
 
-JSONRPC_STATUS CVideoLibrary::RefreshMovie(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::RefreshMovie(const CVariant& parameterObject, CVariant& result)
 {
   int id = static_cast<int>(parameterObject["movieid"].asInteger());
 
@@ -869,7 +941,7 @@ JSONRPC_STATUS CVideoLibrary::RefreshMovie(const std::string &method, ITransport
   CVideoInfoTag infos;
   if (!videodatabase.GetMovieInfo("", infos, id, -1) || //! @todo API support for video version id
       infos.m_iDbId <= 0)
-    return InvalidParams;
+    return NotFound;
 
   bool ignoreNfo = parameterObject["ignorenfo"].asBoolean();
   std::string searchTitle = parameterObject["title"].asString();
@@ -879,7 +951,7 @@ JSONRPC_STATUS CVideoLibrary::RefreshMovie(const std::string &method, ITransport
   return ACK;
 }
 
-JSONRPC_STATUS CVideoLibrary::RefreshTVShow(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::RefreshTVShow(const CVariant& parameterObject, CVariant& result)
 {
   int id = static_cast<int>(parameterObject["tvshowid"].asInteger());
 
@@ -890,7 +962,7 @@ JSONRPC_STATUS CVideoLibrary::RefreshTVShow(const std::string &method, ITranspor
   CFileItemPtr item(new CFileItem());
   CVideoInfoTag infos;
   if (!videodatabase.GetTvShowInfo("", infos, id, item.get()) || infos.m_iDbId <= 0)
-    return InvalidParams;
+    return NotFound;
 
   item->SetFromVideoInfoTag(infos);
 
@@ -902,7 +974,7 @@ JSONRPC_STATUS CVideoLibrary::RefreshTVShow(const std::string &method, ITranspor
   return ACK;
 }
 
-JSONRPC_STATUS CVideoLibrary::RefreshEpisode(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::RefreshEpisode(const CVariant& parameterObject, CVariant& result)
 {
   int id = (int)parameterObject["episodeid"].asInteger();
 
@@ -912,7 +984,7 @@ JSONRPC_STATUS CVideoLibrary::RefreshEpisode(const std::string &method, ITranspo
 
   CVideoInfoTag infos;
   if (!videodatabase.GetEpisodeInfo("", infos, id) || infos.m_iDbId <= 0)
-    return InvalidParams;
+    return NotFound;
 
   CFileItemPtr item = std::make_shared<CFileItem>(infos);
   // We need to set the correct base path to get the valid fanart
@@ -927,7 +999,7 @@ JSONRPC_STATUS CVideoLibrary::RefreshEpisode(const std::string &method, ITranspo
   return ACK;
 }
 
-JSONRPC_STATUS CVideoLibrary::RefreshMusicVideo(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::RefreshMusicVideo(const CVariant& parameterObject, CVariant& result)
 {
   int id = static_cast<int>(parameterObject["musicvideoid"].asInteger());
 
@@ -937,7 +1009,7 @@ JSONRPC_STATUS CVideoLibrary::RefreshMusicVideo(const std::string &method, ITran
 
   CVideoInfoTag infos;
   if (!videodatabase.GetMusicVideoInfo("", infos, id) || infos.m_iDbId <= 0)
-    return InvalidParams;
+    return NotFound;
 
   bool ignoreNfo = parameterObject["ignorenfo"].asBoolean();
   std::string searchTitle = parameterObject["title"].asString();
@@ -947,27 +1019,27 @@ JSONRPC_STATUS CVideoLibrary::RefreshMusicVideo(const std::string &method, ITran
   return ACK;
 }
 
-JSONRPC_STATUS CVideoLibrary::RemoveMovie(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::RemoveMovie(const CVariant& parameterObject, CVariant& result)
 {
   return RemoveVideo(parameterObject);
 }
 
-JSONRPC_STATUS CVideoLibrary::RemoveTVShow(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::RemoveTVShow(const CVariant& parameterObject, CVariant& result)
 {
   return RemoveVideo(parameterObject);
 }
 
-JSONRPC_STATUS CVideoLibrary::RemoveEpisode(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::RemoveEpisode(const CVariant& parameterObject, CVariant& result)
 {
   return RemoveVideo(parameterObject);
 }
 
-JSONRPC_STATUS CVideoLibrary::RemoveMusicVideo(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::RemoveMusicVideo(const CVariant& parameterObject, CVariant& result)
 {
   return RemoveVideo(parameterObject);
 }
 
-JSONRPC_STATUS CVideoLibrary::Scan(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::Scan(const CVariant& parameterObject, CVariant& result)
 {
   std::string directory = parameterObject["directory"].asString();
   std::string cmd =
@@ -978,7 +1050,79 @@ JSONRPC_STATUS CVideoLibrary::Scan(const std::string &method, ITransportLayer *t
   return ACK;
 }
 
-JSONRPC_STATUS CVideoLibrary::Export(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::SetSourceContent(const CVariant& parameterObject, CVariant& result)
+{
+  ParsedSetSourceContent parsed;
+  const JSONRPC_STATUS status = ParseSetSourceContentParams(parameterObject, parsed);
+  if (status != OK)
+  {
+    return status;
+  }
+
+  // SetScraperForPath() stores the path verbatim, GetScraperForPath() reads it back as a
+  // directory, so an unterminated path would never be found again.
+  if (!URIUtils::IsMultiPath(parsed.path))
+  {
+    URIUtils::AddSlashAtEnd(parsed.path);
+  }
+
+  CVideoDatabase videodatabase;
+  if (!videodatabase.Open())
+  {
+    return InternalError;
+  }
+
+  // allAudio has no parameter, but SetScraperForPath() writes it in every branch.
+  KODI::VIDEO::SScanSettings existing;
+  videodatabase.GetScraperForPath(parsed.path, existing);
+  parsed.settings.m_allExtAudio = existing.m_allExtAudio;
+
+  ADDON::ScraperPtr scraper;
+  if (parsed.content != ADDON::ContentType::NONE)
+  {
+    // By type: a scraper serving more than one content type has an instance per type, and the
+    // binding is stored with the instance's own content.
+    ADDON::AddonPtr addon;
+    ADDON::CAddonMgr& addonMgr = CServiceBroker::GetAddonMgr();
+    if (!addonMgr.GetAddon(parsed.scraperId, addon, ADDON::ScraperTypeFromContent(parsed.content),
+                           ADDON::OnlyEnabled::CHOICE_YES))
+    {
+      return addonMgr.GetAddon(parsed.scraperId, addon, ADDON::OnlyEnabled::CHOICE_YES)
+                 ? InvalidParams
+                 : NotFound;
+    }
+
+    scraper = std::dynamic_pointer_cast<ADDON::CScraper>(addon);
+    if (!scraper)
+    {
+      return InvalidParams;
+    }
+
+    // Without supplied XML a failure is the scraper's own defaults, not the caller's doing.
+    if (!scraper->SetPathSettings(parsed.content, parsed.scraperSettings) &&
+        !parsed.scraperSettings.empty())
+    {
+      return InvalidParams;
+    }
+  }
+  else if (parsed.clearMode == SourceContentClearMode::REMOVE)
+  {
+    videodatabase.RemoveContentForPath(parsed.path);
+  }
+
+  videodatabase.SetScraperForPath(parsed.path, scraper, parsed.settings);
+
+  CUtil::DeleteVideoDatabaseDirectoryCache();
+
+  if (parsed.refresh)
+  {
+    CVideoLibraryQueue::GetInstance().ScanLibrary(parsed.path, true, true);
+  }
+
+  return ACK;
+}
+
+JSONRPC_STATUS CVideoLibrary::Export(const CVariant& parameterObject, CVariant& result)
 {
   std::string cmd;
   if (parameterObject["options"].isMember("path"))
@@ -1003,7 +1147,7 @@ JSONRPC_STATUS CVideoLibrary::Export(const std::string &method, ITransportLayer 
   return ACK;
 }
 
-JSONRPC_STATUS CVideoLibrary::Clean(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CVideoLibrary::Clean(const CVariant& parameterObject, CVariant& result)
 {
   std::string directory = parameterObject["directory"].asString();
   std::string cmd;
@@ -1020,6 +1164,57 @@ JSONRPC_STATUS CVideoLibrary::Clean(const std::string &method, ITransportLayer *
   return ACK;
 }
 
+std::optional<CVideoLibrary::PlaybackUpdate> CVideoLibrary::EpisodePlaybackUpdate(
+    const CVideoInfoTag& show,
+    bool updatePlaycount,
+    bool updateLastplayed,
+    const CVideoInfoTag& episode)
+{
+  const int count = updatePlaycount ? show.GetPlayCount() : episode.GetPlayCount();
+  if (!updateLastplayed && count == episode.GetPlayCount())
+    return std::nullopt;
+
+  return PlaybackUpdate{count, updateLastplayed ? show.m_lastPlayed : episode.m_lastPlayed};
+}
+
+void CVideoLibrary::ApplyPlaybackState(const CVideoInfoTag& fileDetails, CVideoInfoTag& details)
+{
+  details.m_iFileId = fileDetails.m_iFileId;
+  details.SetPlayCount(std::max(details.GetPlayCount(), fileDetails.GetPlayCount()));
+  if (fileDetails.m_lastPlayed.IsValid() &&
+      (!details.m_lastPlayed.IsValid() || details.m_lastPlayed < fileDetails.m_lastPlayed))
+    details.m_lastPlayed = fileDetails.m_lastPlayed;
+  if (!details.m_dateAdded.IsValid())
+    details.m_dateAdded = fileDetails.m_dateAdded;
+  if (!details.GetResumePoint().IsSet())
+    details.SetResumePoint(fileDetails.GetResumePoint());
+  if (!details.m_streamDetails.HasItems())
+    details.m_streamDetails = fileDetails.m_streamDetails;
+}
+
+bool CVideoLibrary::GetTvShowOfFolder(CVideoDatabase& videodatabase,
+                                      const std::string& path,
+                                      CVideoInfoTag& details,
+                                      CFileItem* item)
+{
+  const int idShow{videodatabase.GetTvShowId(path)};
+  if (idShow < 0)
+    return false;
+
+  std::vector<std::string> folders;
+  if (!videodatabase.GetPathsLinkedToTvShow(idShow, folders) ||
+      std::ranges::none_of(folders, [&path](const std::string& folder)
+                           { return URIUtils::PathEquals(folder, path, true); }))
+    return false;
+
+  if (!videodatabase.GetTvShowInfo(path, details, idShow, item))
+    return false;
+
+  // A show's details carry only the first of its folders
+  details.m_strPath = path;
+  return true;
+}
+
 bool CVideoLibrary::FillFileItem(
     const std::string& strFilename,
     std::shared_ptr<CFileItem>& item,
@@ -1032,12 +1227,29 @@ bool CVideoLibrary::FillFileItem(
   bool filled = false;
   if (videodatabase.Open())
   {
+    // Only a library row describes the item; the files table knows anything ever played.
+    // A tv show is keyed on its folder, so it is only asked about for a folder entry.
     CVideoInfoTag details;
-    if (videodatabase.LoadVideoInfo(strFilename, details))
+    if (videodatabase.GetMovieInfo(strFilename, details) ||
+        videodatabase.GetEpisodeInfo(strFilename, details) ||
+        videodatabase.GetMusicVideoInfo(strFilename, details) ||
+        (item->IsFolder() && GetTvShowOfFolder(videodatabase, strFilename, details, item.get())))
     {
       item->SetFromVideoInfoTag(details);
       item->SetDynPath(strFilename);
       filled = true;
+    }
+    else
+    {
+      // Not a library item: add the files table's playback state to what the entry already says.
+      CVideoInfoTag fileDetails;
+      if (videodatabase.GetFileInfo(strFilename, fileDetails))
+      {
+        ApplyPlaybackState(fileDetails, *item->GetVideoInfoTag());
+        if (item->GetPath().empty())
+          item->SetPath(strFilename);
+        filled = true;
+      }
     }
   }
 
@@ -1115,9 +1327,9 @@ bool CVideoLibrary::FillFileItemList(const CVariant &parameterObject, CFileItemL
   return success;
 }
 
-int CVideoLibrary::RequiresAdditionalDetails(const MediaType& mediaType, const CVariant &parameterObject)
+int CVideoLibrary::RequiresAdditionalDetails(KODI::MEDIA::TYPE mediaType, const CVariant &parameterObject)
 {
-  if (mediaType != MediaTypeMovie && mediaType != MediaTypeTvShow && mediaType != MediaTypeEpisode && mediaType != MediaTypeMusicVideo)
+  if (mediaType != KODI::MEDIA::TYPE::MOVIE && mediaType != KODI::MEDIA::TYPE::TV_SHOW && mediaType != KODI::MEDIA::TYPE::EPISODE && mediaType != KODI::MEDIA::TYPE::MUSIC_VIDEO)
     return VideoDbDetailsNone;
 
   return GetDetailsFromJsonParameters(parameterObject);
@@ -1373,13 +1585,13 @@ void CVideoLibrary::UpdateVideoTag(const CVariant& parameterObject,
   if (ParameterNotNull(parameterObject, "thumbnail"))
   {
     std::string value = parameterObject["thumbnail"].asString();
-    artwork["thumb"] = StringUtils::Trim(value);
+    artwork[KODI::ART::TYPE::THUMB] = StringUtils::Trim(value);
     updatedDetails.insert("art.altered");
   }
   if (ParameterNotNull(parameterObject, "fanart"))
   {
     std::string value = parameterObject["fanart"].asString();
-    artwork["fanart"] = StringUtils::Trim(value);
+    artwork[KODI::ART::TYPE::FANART] = StringUtils::Trim(value);
     updatedDetails.insert("art.altered");
   }
 

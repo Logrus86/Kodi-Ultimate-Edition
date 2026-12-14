@@ -1,5 +1,5 @@
 /*
- *  Copyright (C) 2012-2018 Team Kodi
+ *  Copyright (C) 2012-2026 Team Kodi
  *  This file is part of Kodi - https://kodi.tv
  *
  *  SPDX-License-Identifier: GPL-2.0-or-later
@@ -10,6 +10,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <Neptune/Source/Core/NptReferences.h>
 #include <Neptune/Source/Core/NptStrings.h>
@@ -78,6 +79,8 @@ namespace UPNP
   NPT_String  GetMimeType(const char* filename, const PLT_HttpRequestContext* context = NULL);
   const NPT_String GetProtocolInfo(const CFileItem& item, const char* protocol, const PLT_HttpRequestContext* context = NULL);
 
+  /*! \brief Add each resource again under the other common spelling of its content type. */
+  void AddAlternateMimeResources(PLT_MediaObject& object);
 
   const std::string& CorrectAllItemsSortHack(const std::string &item);
 
@@ -115,6 +118,10 @@ namespace UPNP
 
   std::shared_ptr<CFileItem> BuildObject(PLT_MediaObject* entry,
                                          UPnPService upnp_service = UPnPServiceNone);
+
+  /*! \brief The first subtitle in the language CLanguage::Subtitle() resolves, else the first. */
+  std::string PickExternalSubtitle(const std::string& videoPath,
+                                   const std::vector<std::string>& subtitles);
 
   bool             GetResource(const PLT_MediaObject* entry, CFileItem& item);
   std::shared_ptr<CFileItem> GetFileItem(const NPT_String& uri, const NPT_String& meta);

@@ -10,16 +10,19 @@
 
 #include "DVDCodecs/Overlay/DVDOverlay.h"
 #include "DVDCodecs/Overlay/DVDOverlayImage.h"
+#include "DVDInputStreams/BlurayDiscImage.h"
 #include "IVideoPlayer.h"
-#include "LangInfo.h"
 #include "ServiceBroker.h"
 #include "URL.h"
 #include "filesystem/BlurayCallback.h"
 #include "filesystem/SpecialProtocol.h"
+#include "language/LangInfo.h"
+#include "language/Language.h"
+#include "language/LanguageTag.h"
+#include "resources/ResourcesComponent.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
 #include "utils/Geometry.h"
-#include "utils/LangCodeExpander.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
 #include "utils/XTimeUtils.h"
@@ -27,20 +30,31 @@
 #include "video/VideoFileItemClassify.h"
 #include "video/VideoInfoTag.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cstring>
+#include <iterator>
 #include <limits>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
 #include <libbluray/bluray-version.h>
 #include <libbluray/bluray.h>
-#include <libbluray/log_control.h>
+#include <libbluray/clpi_data.h>
 
 #define LIBBLURAY_BYTESEEK 0
 
 using namespace KODI;
 using namespace std::chrono_literals;
+
+namespace
+{
+/*! libbluray skips an aligned unit (6144 bytes) it cannot read and reports each one. This many in
+    a row, about 6 MB, is a disc that has gone rather than a damaged patch to play past */
+constexpr unsigned int MAX_CONSECUTIVE_READ_ERRORS{1000};
+} // namespace
 
 static int read_blocks(void* handle, void* buf, int lba, int num_blocks)
 {
@@ -75,11 +89,6 @@ CDVDInputStreamBluray::CDVDInputStreamBluray(IVideoPlayer* player, const CFileIt
 CDVDInputStreamBluray::~CDVDInputStreamBluray()
 {
   Close();
-}
-
-void CDVDInputStreamBluray::Abort()
-{
-  m_hold = HOLD_EXIT;
 }
 
 bool CDVDInputStreamBluray::IsEOF()
@@ -136,9 +145,6 @@ BLURAY_TITLE_INFO* CDVDInputStreamBluray::GetTitleFile(const std::string& filena
 
 bool CDVDInputStreamBluray::Open()
 {
-  if(m_player == nullptr)
-    return false;
-
   std::string strPath(m_item.GetDynPath());
   std::string filename;
   std::string root;
@@ -159,27 +165,20 @@ bool CDVDInputStreamBluray::Open()
     CFileItem item(url2, false);
     openDisc = VIDEO::IsProtectedBlurayDisc(item);
 
-    // check for a menu call for an image file
+    // A disc image is opened by libbluray as a stream
+    const std::string imageRoot{KODI::VIDEO::BLURAY::GetDiscImageRoot(strPath)};
+    if (!imageRoot.empty())
+    {
+      CFileItem image(imageRoot, false);
+      if (!OpenStream(image))
+        return false;
+
+      openStream = true;
+    }
+
     if (StringUtils::EqualsNoCase(filename, "menu") &&
         !(m_item.GetStartOffset() == STARTOFFSET_RESUME && m_item.IsResumable()))
-    {
       resumable = false;
-
-      // Remove udf:// if present
-      if (url2.IsProtocol("udf"))
-      {
-        item.SetPath(url2.GetHostName());
-        openDisc = VIDEO::IsProtectedBlurayDisc(item);
-      }
-
-      if (item.IsDiscImage())
-      {
-        if (!OpenStream(item))
-          return false;
-
-        openStream = true;
-      }
-    }
   }
   else if (m_item.IsDiscImage())
   {
@@ -220,14 +219,7 @@ bool CDVDInputStreamBluray::Open()
   // root should not have trailing slash
   URIUtils::RemoveSlashAtEnd(root);
 
-  bd_set_debug_handler(CBlurayCallback::bluray_logger);
-  // DBG_GC traces the graphics controller: which button of which page it renders, and with
-  // which object. It is the only way to see what a disc's menu is actually doing, and it is
-  // what settled where Saint Seiya's selection marker was going. Low volume -- a handful of
-  // lines per menu page -- so it is worth keeping on.
-  bd_set_debug_mask(DBG_CRIT | DBG_BLURAY | DBG_NAV | DBG_GC);
-
-  m_bd = bd_init();
+  m_bd = CBlurayCallback::Init();
 
   if (!m_bd)
   {
@@ -239,6 +231,7 @@ bool CDVDInputStreamBluray::Open()
 
   CLog::Log(LOGDEBUG, "CDVDInputStreamBluray::Open - opening {}", CURL::GetRedacted(root));
 
+  std::unique_lock opening(CBlurayCallback::OpenLock());
   if (openStream)
   {
     if (!bd_open_stream(m_bd, this, read_blocks))
@@ -279,6 +272,9 @@ bool CDVDInputStreamBluray::Open()
       return false;
     }
   }
+  // A disc without an index has its metadata parsed by the first title info otherwise
+  bd_get_meta(m_bd);
+  opening.unlock();
 
   bd_get_event(m_bd, nullptr);
 
@@ -331,14 +327,14 @@ bool CDVDInputStreamBluray::Open()
   if (disc_info->aacs_detected && !disc_info->aacs_handled)
   {
     CLog::Log(LOGERROR, "CDVDInputStreamBluray::Open - Media stream scrambled/encrypted with AACS");
-    m_player->OnDiscNavResult(nullptr, BD_EVENT_ENC_ERROR);
+    NotifyPlayer(nullptr, BD_EVENT_ENC_ERROR);
     return false;
   }
 
   if (disc_info->bdplus_detected && !disc_info->bdplus_handled)
   {
     CLog::Log(LOGERROR, "CDVDInputStreamBluray::Open - Media stream scrambled/encrypted with BD+");
-    m_player->OnDiscNavResult(nullptr, BD_EVENT_ENC_ERROR);
+    NotifyPlayer(nullptr, BD_EVENT_ENC_ERROR);
     return false;
   }
 
@@ -354,8 +350,9 @@ bool CDVDInputStreamBluray::Open()
   }
   else
   {
-    m_navmode = true;
-    if (!disc_info->first_play_supported)
+    // Menus are driven by a player; without one the main title is read directly.
+    m_navmode = m_player != nullptr;
+    if (m_navmode && !disc_info->first_play_supported)
     {
       CLog::Log(LOGERROR, "CDVDInputStreamBluray::Open - Can't play disc in HDMV navigation mode - First Play title not supported");
       m_navmode = false;
@@ -412,6 +409,12 @@ bool CDVDInputStreamBluray::Open()
   return true;
 }
 
+void CDVDInputStreamBluray::NotifyPlayer(void* data, int event)
+{
+  if (m_player)
+    m_player->OnDiscNavResult(data, event);
+}
+
 // close file and reset everything
 void CDVDInputStreamBluray::Close()
 {
@@ -426,6 +429,9 @@ void CDVDInputStreamBluray::Close()
   m_bd = nullptr;
   m_pstream.reset();
   m_rootPath.clear();
+  m_readPos = 0;
+  m_clipSpans.clear();
+  m_clipStart.clear();
 
 #if defined(HAS_UDFREAD)
   // Released last, as the files opened from the volume are closed above
@@ -440,6 +446,30 @@ void CDVDInputStreamBluray::FreeTitleInfo()
 
   m_titleInfo = nullptr;
   m_clip = nullptr;
+  FreeClipInfo();
+}
+
+void CDVDInputStreamBluray::FreeClipInfo()
+{
+  if (m_clipInfo)
+    bd_free_clpi(m_clipInfo);
+
+  m_clipInfo = nullptr;
+}
+
+void CDVDInputStreamBluray::UpdateClipInfo(unsigned int playItem)
+{
+  FreeClipInfo();
+
+  // A copy of the .clpi libbluray read when it opened the title, so this costs no disc access.
+  // The play items of the playlist being played and the clips of the open title are both in the
+  // order the .mpls lists them, so the index of one is the index of the other.
+  m_clipInfo = bd_get_clpi(m_bd, playItem);
+  if (!m_clipInfo)
+    CLog::Log(LOGDEBUG,
+              "CDVDInputStreamBluray::UpdateClipInfo - no clip information for play item {} - the "
+              "streams the playlist does not present will have no language",
+              playItem);
 }
 
 void CDVDInputStreamBluray::ProcessEvent() {
@@ -454,7 +484,7 @@ void CDVDInputStreamBluray::ProcessEvent() {
     {
     case BD_ERROR_HDMV:
     case BD_ERROR_BDJ:
-      m_player->OnDiscNavResult(nullptr, BD_EVENT_MENU_ERROR);
+      NotifyPlayer(nullptr, BD_EVENT_MENU_ERROR);
       break;
     default:
       break;
@@ -464,7 +494,13 @@ void CDVDInputStreamBluray::ProcessEvent() {
     break;
 
   case BD_EVENT_READ_ERROR:
-    CLog::Log(LOGERROR, "CDVDInputStreamBluray - BD_EVENT_READ_ERROR");
+    ++m_readErrors;
+    CLog::Log(LOGERROR, "CDVDInputStreamBluray - BD_EVENT_READ_ERROR ({} in a row)", m_readErrors);
+    if (m_readErrors == MAX_CONSECUTIVE_READ_ERRORS)
+      CLog::Log(LOGERROR,
+                "CDVDInputStreamBluray - Giving up after {} read errors in a row, the disc may "
+                "have been removed. Playback can't be continued.",
+                m_readErrors);
     break;
 
   case BD_EVENT_ENCRYPTED:
@@ -481,7 +517,7 @@ void CDVDInputStreamBluray::ProcessEvent() {
       break;
     }
     m_hold = HOLD_ERROR;
-    m_player->OnDiscNavResult(nullptr, BD_EVENT_ENC_ERROR);
+    NotifyPlayer(nullptr, BD_EVENT_ENC_ERROR);
     break;
 
   /* playback control */
@@ -496,7 +532,7 @@ void CDVDInputStreamBluray::ProcessEvent() {
   case BD_EVENT_STILL_TIME:
     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_STILL_TIME {}", m_event.param);
     pid = m_event.param;
-    m_player->OnDiscNavResult(static_cast<void*>(&pid), BD_EVENT_STILL_TIME);
+    NotifyPlayer(static_cast<void*>(&pid), BD_EVENT_STILL_TIME);
     m_hold = HOLD_STILL;
     break;
 
@@ -506,12 +542,12 @@ void CDVDInputStreamBluray::ProcessEvent() {
     pid = m_event.param;
 
     if (pid == 0)
-      m_player->OnDiscNavResult(static_cast<void*>(&pid), BD_EVENT_STILL);
+      NotifyPlayer(static_cast<void*>(&pid), BD_EVENT_STILL);
     break;
 
   case BD_EVENT_DISCONTINUITY:
     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_DISCONTINUITY");
-    m_player->OnDiscNavResult(&m_event.param, BD_EVENT_DISCONTINUITY);
+    NotifyPlayer(&m_event.param, BD_EVENT_DISCONTINUITY);
     m_hold = HOLD_NONE;
     break;
 
@@ -531,7 +567,8 @@ void CDVDInputStreamBluray::ProcessEvent() {
   case BD_EVENT_END_OF_TITLE:
     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_END_OF_TITLE {}", m_event.param);
     /* when a title ends, playlist WILL eventually change */
-    FreeTitleInfo();
+    if (m_navmode)
+      FreeTitleInfo();
     break;
 
   case BD_EVENT_TITLE:
@@ -567,7 +604,11 @@ void CDVDInputStreamBluray::ProcessEvent() {
   case BD_EVENT_PLAYITEM:
     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_PLAYITEM {}", m_event.param);
     if (m_titleInfo && m_event.param < m_titleInfo->clip_count)
+    {
       m_clip = &m_titleInfo->clips[m_event.param];
+      UpdateClipInfo(m_event.param);
+      OpenClipSpan();
+    }
     break;
 
   case BD_EVENT_CHAPTER:
@@ -591,13 +632,13 @@ void CDVDInputStreamBluray::ProcessEvent() {
     if (m_titleInfo && m_clip && static_cast<uint32_t>(m_clip->audio_stream_count) > (m_event.param - 1))
       pid = m_clip->audio_streams[m_event.param - 1].pid;
     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_AUDIO_STREAM {} {}", m_event.param, pid);
-    m_player->OnDiscNavResult(static_cast<void*>(&pid), BD_EVENT_AUDIO_STREAM);
+    NotifyPlayer(static_cast<void*>(&pid), BD_EVENT_AUDIO_STREAM);
     break;
 
   case BD_EVENT_PG_TEXTST:
     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_PG_TEXTST {}", m_event.param);
     pid = m_event.param;
-    m_player->OnDiscNavResult(static_cast<void*>(&pid), BD_EVENT_PG_TEXTST);
+    NotifyPlayer(static_cast<void*>(&pid), BD_EVENT_PG_TEXTST);
     break;
 
   case BD_EVENT_PG_TEXTST_STREAM:
@@ -606,7 +647,8 @@ void CDVDInputStreamBluray::ProcessEvent() {
       pid = m_clip->pg_streams[m_event.param - 1].pid;
     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_PG_TEXTST_STREAM {}, {}", m_event.param,
               pid);
-    m_player->OnDiscNavResult(static_cast<void*>(&pid), BD_EVENT_PG_TEXTST_STREAM);
+    m_pgStreamNumber = m_event.param;
+    NotifyPlayer(static_cast<void*>(&pid), BD_EVENT_PG_TEXTST_STREAM);
     break;
 
   case BD_EVENT_MENU:
@@ -618,7 +660,7 @@ void CDVDInputStreamBluray::ProcessEvent() {
     // player drawing the disc's overlays itself otherwise has only the overlays to go on,
     // and has to guess from them whether the viewer is looking at a menu.
     pid = static_cast<int>(m_event.param);
-    m_player->OnDiscNavResult(static_cast<void*>(&pid), BD_EVENT_MENU);
+    NotifyPlayer(static_cast<void*>(&pid), BD_EVENT_MENU);
     break;
 
   case BD_EVENT_IDLE:
@@ -652,7 +694,7 @@ void CDVDInputStreamBluray::ProcessEvent() {
 
   case BD_EVENT_PLAYLIST_STOP:
     CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - BD_EVENT_PLAYLIST_STOP: flush buffers");
-    m_player->OnDiscNavResult(nullptr, BD_EVENT_PLAYLIST_STOP);
+    NotifyPlayer(nullptr, BD_EVENT_PLAYLIST_STOP);
     break;
   case BD_EVENT_NONE:
     break;
@@ -670,6 +712,21 @@ void CDVDInputStreamBluray::ProcessEvent() {
 int CDVDInputStreamBluray::Read(uint8_t* buf, int buf_size)
 {
   int result = 0;
+  if (m_navmode && !m_clipStart.empty() && !m_clipStartHeld && m_clipStartOffset == 0)
+    DropClipStartOnJump();
+  if (!m_clipStart.empty())
+  {
+    if (m_clipStartHeld)
+      return 0;
+
+    result = std::min(buf_size, static_cast<int>(m_clipStart.size() - m_clipStartOffset));
+    std::copy_n(m_clipStart.data() + m_clipStartOffset, result, buf);
+    m_clipStartOffset += result;
+    m_readPos += result;
+    if (m_clipStartOffset == m_clipStart.size())
+      m_clipStart.clear();
+    return result;
+  }
   m_dispTimeBeforeRead = static_cast<int>((bd_tell_time(m_bd) / 90));
   if(m_navmode)
   {
@@ -678,8 +735,7 @@ int CDVDInputStreamBluray::Read(uint8_t* buf, int buf_size)
       if (m_hold == HOLD_HELD)
          return 0;
 
-      if(  m_hold == HOLD_ERROR
-        || m_hold == HOLD_EXIT)
+      if (m_hold == HOLD_ERROR || m_aborted || HasGivenUpReading())
         return -1;
 
       result = bd_read_ext (m_bd, buf, buf_size, &m_event);
@@ -689,6 +745,10 @@ int CDVDInputStreamBluray::Read(uint8_t* buf, int buf_size)
         m_hold = HOLD_ERROR;
         return result;
       }
+
+      // Before the holding events, as a read crossing a clip boundary returns data with one
+      if (result > 0)
+        m_readErrors = 0;
 
       /* Check for holding events */
       switch(m_event.event) {
@@ -700,6 +760,11 @@ int CDVDInputStreamBluray::Read(uint8_t* buf, int buf_size)
           if(m_hold != HOLD_DATA)
           {
             m_hold = HOLD_HELD;
+            if (m_event.event == BD_EVENT_PLAYITEM && result > 0)
+            {
+              HoldClipStart(buf, result);
+              return 0;
+            }
             return result;
           }
           break;
@@ -723,21 +788,120 @@ int CDVDInputStreamBluray::Read(uint8_t* buf, int buf_size)
           break;
       }
 
+      const bool queued = m_event.event != BD_EVENT_NONE && m_hold != HOLD_DATA;
       if(result > 0)
         m_hold = HOLD_NONE;
 
       ProcessEvent();
+
+      // a clip open can queue its play item behind other events of the same read
+      while (result > 0 && queued && m_hold == HOLD_NONE && bd_get_event(m_bd, &m_event))
+      {
+        switch (m_event.event)
+        {
+          case BD_EVENT_PLAYITEM:
+            m_hold = HOLD_HELD;
+            HoldClipStart(buf, result);
+            return 0;
+          case BD_EVENT_SEEK:
+          case BD_EVENT_TITLE:
+          case BD_EVENT_ANGLE:
+          case BD_EVENT_PLAYLIST:
+          case BD_EVENT_STILL_TIME:
+            m_hold = HOLD_HELD;
+            return result;
+
+          default:
+            break;
+        }
+        ProcessEvent();
+      }
 
     } while(result == 0);
 
   }
   else
   {
-    result = bd_read(m_bd, buf, buf_size);
-    while (bd_get_event(m_bd, &m_event))
-      ProcessEvent();
+    unsigned int readErrors{0};
+    bool discontinuity = false;
+    do
+    {
+      if (m_aborted || HasGivenUpReading())
+        return -1;
+      readErrors = m_readErrors;
+      result = bd_read(m_bd, buf, buf_size);
+      if (result > 0)
+        m_readErrors = 0;
+      while (bd_get_event(m_bd, &m_event))
+      {
+        if (m_event.event == BD_EVENT_DISCONTINUITY)
+          discontinuity = true;
+        ProcessEvent();
+      }
+      // A unit libbluray skips as broken is reported and read as nothing, which the demuxer would
+      // take for the end of the title
+    } while (result == 0 && m_readErrors > readErrors);
+    // the read starts the new clip, which the demuxer being reset must not consume
+    if (discontinuity && result > 0 && m_player)
+    {
+      HoldClipStart(buf, result);
+      return 0;
+    }
+    if (result > 0)
+      m_readPos += result;
   }
   return result;
+}
+
+bool CDVDInputStreamBluray::HasGivenUpReading() const
+{
+  return m_readErrors >= MAX_CONSECUTIVE_READ_ERRORS;
+}
+
+void CDVDInputStreamBluray::HoldClipStart(const uint8_t* buf, int size)
+{
+  m_clipStart.assign(buf, buf + size);
+  m_clipStartOffset = 0;
+  m_clipStartHeld = true;
+  m_clipStartEnd = bd_tell(m_bd);
+  CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - holding {} bytes of the new clip", size);
+}
+
+// a menu action or a disc program can move away from the held play item during the hold; an HDMV
+// jump is reported only when the VM runs again, a BD-J reposition shows only in the read position
+void CDVDInputStreamBluray::DropClipStartOnJump()
+{
+  while (true)
+  {
+    if (bd_read_ext(m_bd, nullptr, 0, &m_event) < 0)
+    {
+      m_hold = HOLD_ERROR;
+      break;
+    }
+    if (m_event.event == BD_EVENT_NONE)
+      break;
+
+    switch (m_event.event)
+    {
+      case BD_EVENT_SEEK:
+      case BD_EVENT_TITLE:
+      case BD_EVENT_ANGLE:
+      case BD_EVENT_PLAYLIST:
+      case BD_EVENT_PLAYLIST_STOP:
+        m_clipStart.clear();
+        break;
+      default:
+        break;
+    }
+    ProcessEvent();
+    if (m_hold == HOLD_ERROR || m_aborted)
+      break;
+  }
+
+  if (m_hold == HOLD_ERROR || m_aborted || bd_tell(m_bd) != m_clipStartEnd)
+    m_clipStart.clear();
+  else if (!m_clipStart.empty() && m_hold == HOLD_DATA)
+    m_hold = HOLD_NONE;
 }
 
 int CDVDInputStreamBluray::ReadBlocks(uint8_t* buf, int lba, int num_blocks)
@@ -780,7 +944,9 @@ void CDVDInputStreamBluray::OverlayClose()
     plane.o.clear();
   auto group = std::make_shared<CDVDOverlayGroup>();
   group->bForced = true;
-  m_player->OnDiscNavResult(static_cast<void*>(&group), BD_EVENT_MENU_OVERLAY);
+  group->SetDiscMenu(true);
+  group->SetOverlayContainerFlushable(false);
+  NotifyPlayer(static_cast<void*>(&group), BD_EVENT_MENU_OVERLAY);
   m_hasOverlay = false;
 #endif
 }
@@ -840,6 +1006,8 @@ void CDVDInputStreamBluray::OverlayFlush(int64_t pts)
   group->bForced       = true;
   group->iPTSStartTime = static_cast<double>(pts);
   group->iPTSStopTime  = 0;
+  group->SetDiscMenu(true);
+  group->SetOverlayContainerFlushable(false);
 
   for(SPlane& plane : m_planes)
   {
@@ -847,7 +1015,7 @@ void CDVDInputStreamBluray::OverlayFlush(int64_t pts)
       group->m_overlays.push_back(*it);
   }
 
-  m_player->OnDiscNavResult(static_cast<void*>(&group), BD_EVENT_MENU_OVERLAY);
+  NotifyPlayer(static_cast<void*>(&group), BD_EVENT_MENU_OVERLAY);
   m_hasOverlay = true;
 #endif
 }
@@ -953,11 +1121,14 @@ void CDVDInputStreamBluray::OverlayCallbackARGB(const struct bd_argb_overlay_s *
     SOverlay overlay = std::make_shared<CDVDOverlayImage>();
 
     overlay->palette.clear();
-    size_t bytes = static_cast<size_t>(ov->stride * ov->h * 4);
-    overlay->pixels.resize(bytes);
-    memcpy(overlay->pixels.data(), ov->argb, bytes);
+    overlay->linesize = ov->w * 4;
+    overlay->pixels.resize(static_cast<size_t>(overlay->linesize) * ov->h);
 
-    overlay->linesize = ov->stride * 4;
+    // argb points into libbluray's full width image, so the last line's stride runs past its end
+    for (int row = 0; row < ov->h; ++row)
+      memcpy(overlay->pixels.data() + static_cast<size_t>(row) * overlay->linesize,
+             ov->argb + static_cast<size_t>(row) * ov->stride, overlay->linesize);
+
     overlay->x = ov->x;
     overlay->y = ov->y;
     overlay->height = ov->h;
@@ -1005,8 +1176,13 @@ bool CDVDInputStreamBluray::PosTime(int ms)
   if(bd_seek_time(m_bd, ms * 90) < 0)
     return false;
 
+  m_clipStart.clear();
+  // a held still belongs to the position the seek left
+  if (m_event.event != BD_EVENT_NONE && m_event.event != BD_EVENT_STILL_TIME)
+    ProcessEvent();
   while (bd_get_event(m_bd, &m_event))
     ProcessEvent();
+  OpenClipSpan();
 
   return true;
 }
@@ -1047,8 +1223,13 @@ bool CDVDInputStreamBluray::SeekChapter(int ch)
   if(m_titleInfo && bd_seek_chapter(m_bd, ch-1) < 0)
     return false;
 
+  m_clipStart.clear();
+  // a held still belongs to the position the seek left
+  if (m_event.event != BD_EVENT_NONE && m_event.event != BD_EVENT_STILL_TIME)
+    ProcessEvent();
   while (bd_get_event(m_bd, &m_event))
     ProcessEvent();
+  OpenClipSpan();
 
   return true;
 }
@@ -1118,28 +1299,203 @@ static bool find_stream(int pid, BLURAY_STREAM_INFO *info, int count, std::strin
   return true;
 }
 
+static bool is_first_stream(int pid, const BLURAY_STREAM_INFO* info, int count)
+{
+  return count > 0 && info[0].pid == static_cast<uint16_t>(pid);
+}
+
+bool CDVDInputStreamBluray::GetPlaylistStreamLanguage(int pid, std::string& language) const
+{
+  if (pid == HDMV_PID_VIDEO)
+    return find_stream(pid, m_clip->video_streams, m_clip->video_stream_count, language);
+  if (HDMV_PID_AUDIO_FIRST <= pid && pid <= HDMV_PID_AUDIO_LAST)
+    return find_stream(pid, m_clip->audio_streams, m_clip->audio_stream_count, language);
+  if ((HDMV_PID_PG_FIRST <= pid && pid <= HDMV_PID_PG_LAST) ||
+      (HDMV_PID_PG_HDR_FIRST <= pid && pid <= HDMV_PID_PG_HDR_LAST))
+    return find_stream(pid, m_clip->pg_streams, m_clip->pg_stream_count, language);
+  if (HDMV_PID_IG_FIRST <= pid && pid <= HDMV_PID_IG_LAST)
+    return find_stream(pid, m_clip->ig_streams, m_clip->ig_stream_count, language);
+
+  CLog::Log(LOGDEBUG, "CDVDInputStreamBluray::GetStreamInfo - unhandled pid {}", pid);
+  return false;
+}
+
+bool CDVDInputStreamBluray::GetClipStreamLanguage(int pid, std::string& language) const
+{
+  if (!m_clipInfo)
+    return false;
+
+  const CLPI_PROG_INFO& programs{m_clipInfo->program};
+  for (unsigned int i = 0; i < programs.num_prog; ++i)
+  {
+    const CLPI_PROG& program{programs.progs[i]};
+    for (unsigned int j = 0; j < program.num_streams; ++j)
+    {
+      const CLPI_PROG_STREAM& stream{program.streams[j]};
+      if (stream.pid != static_cast<uint16_t>(pid))
+        continue;
+
+      // The language is three characters, and absent for a stream that has none (video)
+      if (stream.lang[0] == 0)
+        return false;
+
+      language = std::string(stream.lang, strnlen(stream.lang, sizeof(stream.lang)));
+      return true;
+    }
+  }
+
+  return false;
+}
+
 void CDVDInputStreamBluray::GetStreamInfo(int pid, std::string &language)
 {
   if(!m_titleInfo || !m_clip)
     return;
 
-  if (pid == HDMV_PID_VIDEO)
-    find_stream(pid, m_clip->video_streams, m_clip->video_stream_count, language);
-  else if (HDMV_PID_AUDIO_FIRST <= pid && pid <= HDMV_PID_AUDIO_LAST)
-    find_stream(pid, m_clip->audio_streams, m_clip->audio_stream_count, language);
-  else if (HDMV_PID_PG_FIRST <= pid && pid <= HDMV_PID_PG_LAST)
-    find_stream(pid, m_clip->pg_streams, m_clip->pg_stream_count, language);
-  else if (HDMV_PID_PG_HDR_FIRST <= pid && pid <= HDMV_PID_PG_HDR_LAST)
-    find_stream(pid, m_clip->pg_streams, m_clip->pg_stream_count, language);
-  else if (HDMV_PID_IG_FIRST <= pid && pid <= HDMV_PID_IG_LAST)
-    find_stream(pid, m_clip->ig_streams, m_clip->ig_stream_count, language);
-  else
-    CLog::Log(LOGDEBUG, "CDVDInputStreamBluray::GetStreamInfo - unhandled pid {}", pid);
+  if (GetPlaylistStreamLanguage(pid, language))
+    return;
+
+  // The demuxer drops the audio and subtitle streams the playlist does not present (see
+  // IsPresentedStream), so this names the others its clip carries, eg. secondary audio or a stream
+  // only another play item presents.
+  if (!GetClipStreamLanguage(pid, language))
+    CLog::Log(LOGDEBUG,
+              "CDVDInputStreamBluray::GetStreamInfo - no language for pid {} in the playlist or "
+              "its clip",
+              pid);
+}
+
+bool CDVDInputStreamBluray::IsDefaultStream(int pid) const
+{
+  if (!m_titleInfo || !m_clip)
+    return false;
+
+  // The clip's stream number table lists the primary streams in stream number order, and a player
+  // starts with audio stream number 1 (PSR1) and presentation graphic stream number 1 (PSR2), so
+  // the first entry of each is the disc's default.
+  if (HDMV_PID_AUDIO_FIRST <= pid && pid <= HDMV_PID_AUDIO_LAST)
+    return is_first_stream(pid, m_clip->audio_streams, m_clip->audio_stream_count);
+  if ((HDMV_PID_PG_FIRST <= pid && pid <= HDMV_PID_PG_LAST) ||
+      (HDMV_PID_PG_HDR_FIRST <= pid && pid <= HDMV_PID_PG_HDR_LAST))
+    return is_first_stream(pid, m_clip->pg_streams, m_clip->pg_stream_count);
+
+  return false;
+}
+
+std::optional<CDVDInputStreamBluray::ClipTime> CDVDInputStreamBluray::GetClipTime(
+    uint64_t readPos) const
+{
+  const auto it = std::ranges::upper_bound(m_clipSpans, readPos, {}, &ClipSpan::readPos);
+  if (it == m_clipSpans.begin())
+    return {};
+
+  return std::prev(it)->time;
+}
+
+void CDVDInputStreamBluray::OpenClipSpan()
+{
+  if (m_navmode)
+    return;
+
+  ClipSpan span{m_readPos};
+  if (m_clip)
+    span.time = ClipTime{m_clip->in_time, m_clip->start_time};
+  m_clipSpans.push_back(span);
+}
+
+static unsigned int stream_number(int pid, const BLURAY_STREAM_INFO* info, int count)
+{
+  for (int i = 0; i < count; ++i)
+  {
+    if (info[i].pid == static_cast<uint16_t>(pid))
+      return i + 1;
+  }
+  return 0;
+}
+
+bool CDVDInputStreamBluray::IsPresentedStream(int pid) const
+{
+  return !m_titleInfo || IsPresentedStream(*m_titleInfo, pid);
+}
+
+bool CDVDInputStreamBluray::IsPresentedStream(const BLURAY_TITLE_INFO& title, int pid)
+{
+  const bool audio{HDMV_PID_AUDIO_FIRST <= pid && pid <= HDMV_PID_AUDIO_LAST};
+  const bool pg{(HDMV_PID_PG_FIRST <= pid && pid <= HDMV_PID_PG_LAST) ||
+                (HDMV_PID_PG_HDR_FIRST <= pid && pid <= HDMV_PID_PG_HDR_LAST)};
+  // Not secondary audio, commonly the commentary of a picture-in-picture playlist sharing the clip,
+  // which the library does not offer beside a feature, nor text subtitles, played from a sub path
+  if (!audio && !pg)
+    return true;
+
+  // As in the library, a playlist whose longest play item has no stream number table presents what
+  // its clip carries (see CStreamParser), the play item times read as the library reads them, each
+  // truncated to milliseconds (see CMPLSParser)
+  const std::span<const BLURAY_CLIP_INFO> clips{title.clips, title.clip_count};
+  const auto longest{std::ranges::max_element(clips, {}, [](const BLURAY_CLIP_INFO& clip)
+                                              { return clip.out_time / 90 - clip.in_time / 90; })};
+  if (longest == clips.end() || (longest->video_stream_count == 0 &&
+                                 longest->audio_stream_count == 0 && longest->pg_stream_count == 0))
+    return true;
+
+  // Any play item of the playlist, as a seamless connection to the next does not reopen the
+  // demuxer, and as the library records the streams the playlist presents
+  return std::ranges::any_of(
+      clips,
+      [audio, pid](const BLURAY_CLIP_INFO& clip)
+      {
+        return audio ? stream_number(pid, clip.audio_streams, clip.audio_stream_count) != 0
+                     : stream_number(pid, clip.pg_streams, clip.pg_stream_count) != 0;
+      });
+}
+
+bool CDVDInputStreamBluray::CanSelectStream() const
+{
+  // libbluray already plays the play item of a held event, which m_clip does not describe yet
+  return m_bd && m_navmode && m_titleInfo && m_clip && m_hold != HOLD_HELD &&
+         m_event.event == BD_EVENT_NONE;
+}
+
+bool CDVDInputStreamBluray::SetActiveAudioStream(int pid)
+{
+  if (!CanSelectStream())
+    return false;
+
+  const unsigned int number{stream_number(pid, m_clip->audio_streams, m_clip->audio_stream_count)};
+  if (number == 0)
+    return false;
+
+  // returns an int only since libbluray 1.4.1, and 0 also when nothing changed
+  bd_select_stream(m_bd, BLURAY_AUDIO_STREAM, number, 1);
+  return true;
+}
+
+bool CDVDInputStreamBluray::SetActiveSubtitleStream(int pid, bool visible)
+{
+  if (!CanSelectStream())
+    return false;
+
+  const unsigned int number{stream_number(pid, m_clip->pg_streams, m_clip->pg_stream_count)};
+  if (number == 0)
+    return false;
+
+  bd_select_stream(m_bd, BLURAY_PG_TEXTST_STREAM, number, visible);
+  m_pgStreamNumber = number;
+  return true;
+}
+
+void CDVDInputStreamBluray::SetSubtitleVisible(bool visible)
+{
+  if (!CanSelectStream() || m_pgStreamNumber == 0 ||
+      m_pgStreamNumber > static_cast<uint32_t>(m_clip->pg_stream_count))
+    return;
+
+  bd_select_stream(m_bd, BLURAY_PG_TEXTST_STREAM, m_pgStreamNumber, visible);
 }
 
 CDVDInputStream::ENextStream CDVDInputStreamBluray::NextStream()
 {
-  if(!m_navmode || m_hold == HOLD_EXIT || m_hold == HOLD_ERROR)
+  if (!m_navmode || m_aborted || m_hold == HOLD_ERROR || HasGivenUpReading())
     return NEXTSTREAM_NONE;
 
   /* process any current event */
@@ -1148,6 +1504,10 @@ CDVDInputStream::ENextStream CDVDInputStreamBluray::NextStream()
   /* process all queued up events */
   while(bd_get_event(m_bd, &m_event))
     ProcessEvent();
+
+  // The last read error can be queued with the events of a clip boundary
+  if (HasGivenUpReading())
+    return NEXTSTREAM_NONE;
 
   if(m_hold == HOLD_STILL)
     return NEXTSTREAM_RETRY;
@@ -1176,6 +1536,9 @@ void CDVDInputStreamBluray::UserInput(bd_vk_key_e vk)
   }
   else
   {
+    // an event the input stream still holds for the player came first
+    if (m_event.event != BD_EVENT_NONE)
+      ProcessEvent();
     /* process all queued up events */
     while (bd_get_event(m_bd, &m_event))
       ProcessEvent();
@@ -1354,18 +1717,20 @@ void CDVDInputStreamBluray::SetupPlayerSettings()
   bd_set_player_setting(m_bd, BLURAY_PLAYER_SETTING_PLAYER_PROFILE, BLURAY_PLAYER_PROFILE_5_v2_4);
 #endif
 
-  std::string langCode;
-  g_LangCodeExpander.ConvertToISO6392T(g_langInfo.GetDVDAudioLanguage(), langCode);
-  bd_set_player_setting_str(m_bd, BLURAY_PLAYER_SETTING_AUDIO_LANG, langCode.c_str());
+  const std::string audioLang{KODI::LANGUAGE::CLanguage::GetInstance().Audio().AsIso6392T()};
+  bd_set_player_setting_str(m_bd, BLURAY_PLAYER_SETTING_AUDIO_LANG, audioLang.c_str());
 
-  g_LangCodeExpander.ConvertToISO6392T(g_langInfo.GetDVDSubtitleLanguage(), langCode);
-  bd_set_player_setting_str(m_bd, BLURAY_PLAYER_SETTING_PG_LANG, langCode.c_str());
+  const std::string subtitleLang{KODI::LANGUAGE::CLanguage::GetInstance().Subtitle().AsIso6392T()};
+  bd_set_player_setting_str(m_bd, BLURAY_PLAYER_SETTING_PG_LANG, subtitleLang.c_str());
 
-  g_LangCodeExpander.ConvertToISO6392T(g_langInfo.GetDVDMenuLanguage(), langCode);
-  bd_set_player_setting_str(m_bd, BLURAY_PLAYER_SETTING_MENU_LANG, langCode.c_str());
+  const std::string menuLang{KODI::LANGUAGE::CLanguage::GetInstance().UI().AsIso6392T()};
+  bd_set_player_setting_str(m_bd, BLURAY_PLAYER_SETTING_MENU_LANG, menuLang.c_str());
 
-  g_LangCodeExpander.ConvertToISO6391(g_langInfo.GetRegionLocale(), langCode);
-  bd_set_player_setting_str(m_bd, BLURAY_PLAYER_SETTING_COUNTRY_CODE, langCode.c_str());
+  const std::string countryCode{CServiceBroker::GetResourcesComponent()
+                                    .GetLangInfo()
+                                    .GetRegionTerritory()
+                                    .AsIso3166_1Alpha2()};
+  bd_set_player_setting_str(m_bd, BLURAY_PLAYER_SETTING_COUNTRY_CODE, countryCode.c_str());
 
 #ifdef HAVE_LIBBLURAY_BDJ
   std::string cacheDir = CSpecialProtocol::TranslatePath("special://userdata/cache/bluray/cache");

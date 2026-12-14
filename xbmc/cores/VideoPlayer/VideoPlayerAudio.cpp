@@ -83,7 +83,7 @@ bool CVideoPlayerAudio::OpenStream(CDVDStreamInfo hints)
 {
   CLog::Log(LOGINFO, "Finding audio codec for: {}", hints.codec);
   bool allowpassthrough = !CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_VIDEOPLAYER_USEDISPLAYASCLOCK);
-  if (m_processInfo.IsRealtimeStream())
+  if (MustDecodeRealtime())
     allowpassthrough = false;
 
   CAEStreamInfo::DataType streamType =
@@ -132,6 +132,7 @@ void CVideoPlayerAudio::OpenStream(CDVDStreamInfo& hints, std::unique_ptr<CDVDAu
     SwitchCodecIfNeeded();
 
   m_audioClock = 0;
+  m_hasAudioTimestamp = false;
   m_stalled = m_messageQueue.GetPacketCount(CDVDMsg::DEMUXER_PACKET) == 0;
 
   m_prevsynctype = -1;
@@ -162,6 +163,10 @@ void CVideoPlayerAudio::CloseStream(bool bWaitForBuffers)
 
   // send abort message to the audio queue
   m_messageQueue.Abort();
+
+  // don't let the thread wait out its add-data timeout on a stalled sink
+  if (!bWait)
+    m_audioSink.AbortAddPackets();
 
   CLog::Log(LOGINFO, "Waiting for audio thread to exit");
 
@@ -340,6 +345,7 @@ void CVideoPlayerAudio::Process()
       m_audioSink.Flush();
       m_stalled = true;
       m_audioClock = 0;
+      m_hasAudioTimestamp = false;
       audioframe.nb_frames = 0;
       m_syncState = IDVDStreamPlayer::SYNC_STARTING;
     }
@@ -349,7 +355,9 @@ void CVideoPlayerAudio::Process()
       m_audioSink.Flush();
       m_stalled = true;
       m_audioClock = 0;
+      m_hasAudioTimestamp = false;
       audioframe.nb_frames = 0;
+      m_holdPending = false;
 
       if (sync)
       {
@@ -396,6 +404,15 @@ void CVideoPlayerAudio::Process()
       m_paused = std::static_pointer_cast<CDVDMsgBool>(pMsg)->m_value;
       CLog::Log(LOGDEBUG, "CVideoPlayerAudio - CDVDMsg::GENERAL_PAUSE: {}", m_paused);
     }
+    else if (pMsg->IsType(CDVDMsg::PLAYER_AUDIO_FORMAT_HOLD))
+    {
+      // GENERAL_PAUSE only stops this thread; the output has to stop too, or the audio already
+      // buffered downstream plays into a receiver that is still acquiring the format.
+      if (std::static_pointer_cast<CDVDMsgBool>(pMsg)->m_value)
+        m_audioSink.Hold();
+      else if (m_syncState == IDVDStreamPlayer::SYNC_INSYNC && m_speed != DVD_PLAYSPEED_PAUSE)
+        m_audioSink.Resume();
+    }
     else if (pMsg->IsType(CDVDMsg::PLAYER_REQUEST_STATE))
     {
       SStateMsg msg;
@@ -417,6 +434,7 @@ void CVideoPlayerAudio::Process()
           m_audioSink.Flush();
           audioframe.nb_frames = 0;
         }
+        m_hasAudioTimestamp = false;
         m_syncState = IDVDStreamPlayer::SYNC_STARTING;
         continue;
       }
@@ -471,6 +489,7 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
     else
     {
       m_audioClock = audioframe.pts;
+      m_hasAudioTimestamp = true;
     }
 
     if (audioframe.format.m_sampleRate && m_streaminfo.samplerate != (int) audioframe.format.m_sampleRate)
@@ -488,7 +507,8 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
 
     // if stream switches to realtime, disable pass through
     // or switch to resample
-    if (m_processInfo.IsRealtimeStream() && m_synctype != SYNC_RESAMPLE)
+    if (m_processInfo.IsRealtimeStream() && m_synctype != SYNC_RESAMPLE &&
+        !(m_pAudioCodec->NeedPassthrough() && !MustDecodeRealtime()))
     {
       m_synctype = SYNC_RESAMPLE;
       if (SwitchCodecIfNeeded())
@@ -513,6 +533,9 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
     if (m_streaminfo.codec == AV_CODEC_ID_FLAC && m_streaminfo.channellayout)
       audioframe.format.m_channelLayout = CAEUtil::GetAEChannelLayout(m_streaminfo.channellayout);
 
+    // Only the start of a playback holds, not a later track or codec change
+    const bool playbackStart = m_playbackStart.exchange(false);
+
     // we have successfully decoded an audio frame, setup renderer to match
     if (!m_audioSink.IsValidFormat(audioframe))
     {
@@ -523,6 +546,14 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
 
       if (!m_audioSink.Create(audioframe, m_streaminfo.codec, m_synctype == SYNC_RESAMPLE))
         CLog::Log(LOGERROR, "{} - failed to create audio renderer", __FUNCTION__);
+      else if (playbackStart || m_holdPending)
+      {
+        // Armed here, resolved once real audio has reached the sink: whether the wire format
+        // changed is the engine's to answer, and it has not configured the sink yet. A sink
+        // replaced before then still belongs to the start.
+        m_holdPending = true;
+        m_holdDelivered = 0.0;
+      }
 
       m_prevsynctype = -1;
 
@@ -564,6 +595,20 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
 
   audioframe.framesOut += framesOutput;
 
+  // INSYNC, not AddPackets: the sink is paused until the player syncs.
+  if (m_holdPending && m_syncState == IDVDStreamPlayer::SYNC_INSYNC && framesOutput > 0 &&
+      audioframe.nb_frames > 0)
+  {
+    m_holdDelivered +=
+        audioframe.duration * (static_cast<double>(framesOutput) / audioframe.nb_frames);
+    if (m_holdDelivered >= DVD_MSEC_TO_TIME(250))
+    {
+      m_holdPending = false;
+      if (m_audioSink.HasSinkFormatChanged())
+        m_messageParent.Put(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_AUDIO_FORMAT_CHANGE));
+    }
+  }
+
   // signal to our parent that we have initialized
   if (m_syncState == IDVDStreamPlayer::SYNC_STARTING)
   {
@@ -577,7 +622,8 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
       msg.player = VideoPlayer_AUDIO;
       msg.cachetotal = m_audioSink.GetMaxDelay() * DVD_TIME_BASE;
       msg.cachetime = m_audioSink.GetDelay();
-      msg.timestamp = audioframe.hasTimestamp ? audioframe.pts : DVD_NOPTS_VALUE;
+      msg.timestamp =
+          (audioframe.hasTimestamp || m_hasAudioTimestamp) ? audioframe.pts : DVD_NOPTS_VALUE;
       m_messageParent.Put(std::make_shared<CDVDMsgType<SStartMsg>>(CDVDMsg::PLAYER_STARTED, msg));
 
       m_streaminfo.channels = audioframe.format.m_channelLayout.Count();
@@ -649,6 +695,11 @@ bool CVideoPlayerAudio::AcceptsData() const
   return !full;
 }
 
+bool CVideoPlayerAudio::MustDecodeRealtime()
+{
+  return m_processInfo.IsRealtimeStream() && !m_processInfo.IsRealtimeAudioPassthroughAllowed();
+}
+
 bool CVideoPlayerAudio::SwitchCodecIfNeeded()
 {
   if (m_displayReset)
@@ -659,7 +710,8 @@ bool CVideoPlayerAudio::SwitchCodecIfNeeded()
   m_displayReset = false;
 
   bool allowpassthrough = !CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_VIDEOPLAYER_USEDISPLAYASCLOCK);
-  if (m_processInfo.IsRealtimeStream() || m_synctype == SYNC_RESAMPLE)
+  // A realtime stream resamples until it is passing through, so that alone does not rule it out
+  if (MustDecodeRealtime() || (m_synctype == SYNC_RESAMPLE && !m_processInfo.IsRealtimeStream()))
     allowpassthrough = false;
 
   CAEStreamInfo::DataType streamType = m_audioSink.GetPassthroughStreamType(
@@ -674,6 +726,7 @@ bool CVideoPlayerAudio::SwitchCodecIfNeeded()
   }
 
   m_pAudioCodec = std::move(codec);
+  m_hasAudioTimestamp = false;
 
   return true;
 }

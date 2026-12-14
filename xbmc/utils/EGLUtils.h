@@ -192,7 +192,9 @@ public:
    */
   bool CreatePlatformDisplay(void* nativeDisplay, EGLNativeDisplayType nativeDisplayLegacy);
 
+#if !defined(TARGET_WASM)
   void SurfaceAttrib(EGLint attribute, EGLint value);
+#endif
   bool CreateSurface(EGLNativeWindowType nativeWindow, EGLint HDRcolorSpace = EGL_NONE);
   bool CreatePlatformSurface(void* nativeWindow, EGLNativeWindowType nativeWindowLegacy);
   bool InitializeDisplay(EGLint renderingApi);
@@ -207,7 +209,7 @@ public:
   void SetDamagedRegions(const CDirtyRegionList& dirtyRegions);
   int GetBufferAge();
   bool IsPlatformSupported() const;
-  EGLint GetConfigAttrib(EGLint attribute) const;
+  EGLint GetConfigAttrib(EGLint attribute, bool hdr = false) const;
 
   EGLDisplay GetEGLDisplay() const
   {

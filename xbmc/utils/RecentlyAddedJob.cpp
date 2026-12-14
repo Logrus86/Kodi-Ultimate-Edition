@@ -16,17 +16,21 @@
 #include "guilib/GUIWindowManager.h"
 #include "guilib/WindowIDs.h"
 #include "music/MusicDatabase.h"
+#include "music/MusicDbPaths.h"
 #include "music/MusicDbUrl.h"
 #include "music/MusicThumbLoader.h"
 #include "music/tags/MusicInfoTag.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
+#include "utils/ArtTypes.h"
 #include "utils/StringUtils.h"
 #include "utils/log.h"
 #include "video/VideoDatabase.h"
 #include "video/VideoInfoTag.h"
 #include "video/VideoThumbLoader.h"
+
+using KODI::MEDIA::NameOf;
 
 #if defined(TARGET_DARWIN_TVOS)
 #include "platform/darwin/tvos/TVOSTopShelf.h"
@@ -56,7 +60,7 @@ bool CRecentlyAddedJob::UpdateVideo()
 
   videodatabase.Open();
 
-  if (videodatabase.GetRecentlyAddedMoviesNav("videodb://recentlyaddedmovies/", items, NUM_ITEMS))
+  if (videodatabase.GetRecentlyAdded(KODI::MEDIA::TYPE::MOVIE, items, NUM_ITEMS))
   {
     for (; i < items.Size(); ++i)
     {
@@ -73,12 +77,12 @@ bool CRecentlyAddedJob::UpdateVideo()
       home->SetProperty("LatestMovie." + value + ".Path"        , item->GetVideoInfoTag()->m_strFileNameAndPath);
       home->SetProperty("LatestMovie." + value + ".Trailer"     , item->GetVideoInfoTag()->m_strTrailer);
 
-      if (!item->HasArt("thumb"))
+      if (!item->HasArt(KODI::ART::TYPE::THUMB))
         loader.LoadItem(item.get());
 
-      home->SetProperty("LatestMovie." + value + ".Thumb"       , item->GetArt("thumb"));
-      home->SetProperty("LatestMovie." + value + ".Fanart"      , item->GetArt("fanart"));
-      home->SetProperty("LatestMovie." + value + ".Poster"      , item->GetArt("poster"));
+      home->SetProperty("LatestMovie." + value + ".Thumb", item->GetArt(KODI::ART::TYPE::THUMB));
+      home->SetProperty("LatestMovie." + value + ".Fanart", item->GetArt(KODI::ART::TYPE::FANART));
+      home->SetProperty("LatestMovie." + value + ".Poster", item->GetArt(KODI::ART::TYPE::POSTER));
     }
   }
   for (; i < NUM_ITEMS; ++i)
@@ -99,7 +103,7 @@ bool CRecentlyAddedJob::UpdateVideo()
   i = 0;
   CFileItemList  TVShowItems;
 
-  if (videodatabase.GetRecentlyAddedEpisodesNav("videodb://recentlyaddedepisodes/", TVShowItems, NUM_ITEMS))
+  if (videodatabase.GetRecentlyAdded(KODI::MEDIA::TYPE::EPISODE, TVShowItems, NUM_ITEMS))
   {
     for (; i < TVShowItems.Size(); ++i)
     {
@@ -120,17 +124,14 @@ bool CRecentlyAddedJob::UpdateVideo()
       home->SetProperty("LatestEpisode." + value + ".EpisodeNumber" , EpisodeNumber);
       home->SetProperty("LatestEpisode." + value + ".Path"          , item->GetVideoInfoTag()->m_strFileNameAndPath);
 
-      if (!item->HasArt("thumb"))
+      if (!item->HasArt(KODI::ART::TYPE::THUMB))
         loader.LoadItem(item.get());
 
-      std::string seasonThumb;
-      if (item->GetVideoInfoTag()->m_iIdSeason > 0)
-        seasonThumb = videodatabase.GetArtForItem(item->GetVideoInfoTag()->m_iIdSeason, MediaTypeSeason, "thumb");
-
-      home->SetProperty("LatestEpisode." + value + ".Thumb"         , item->GetArt("thumb"));
+      home->SetProperty("LatestEpisode." + value + ".Thumb", item->GetArt(KODI::ART::TYPE::THUMB));
       home->SetProperty("LatestEpisode." + value + ".ShowThumb"     , item->GetArt("tvshow.thumb"));
-      home->SetProperty("LatestEpisode." + value + ".SeasonThumb"   , seasonThumb);
-      home->SetProperty("LatestEpisode." + value + ".Fanart"        , item->GetArt("fanart"));
+      home->SetProperty("LatestEpisode." + value + ".SeasonThumb"   , item->GetArt("season.thumb"));
+      home->SetProperty("LatestEpisode." + value + ".Fanart",
+                        item->GetArt(KODI::ART::TYPE::FANART));
     }
   }
   for (; i < NUM_ITEMS; ++i)
@@ -159,7 +160,7 @@ bool CRecentlyAddedJob::UpdateVideo()
   i = 0;
   CFileItemList MusicVideoItems;
 
-  if (videodatabase.GetRecentlyAddedMusicVideosNav("videodb://recentlyaddedmusicvideos/", MusicVideoItems, NUM_ITEMS))
+  if (videodatabase.GetRecentlyAdded(KODI::MEDIA::TYPE::MUSIC_VIDEO, MusicVideoItems, NUM_ITEMS))
   {
     for (; i < MusicVideoItems.Size(); ++i)
     {
@@ -173,11 +174,13 @@ bool CRecentlyAddedJob::UpdateVideo()
       home->SetProperty("LatestMusicVideo." + value + ".Path"        , item->GetVideoInfoTag()->m_strFileNameAndPath);
       home->SetProperty("LatestMusicVideo." + value + ".Artist"      , StringUtils::Join(item->GetVideoInfoTag()->m_artist, CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoItemSeparator));
 
-      if (!item->HasArt("thumb"))
+      if (!item->HasArt(KODI::ART::TYPE::THUMB))
         loader.LoadItem(item.get());
 
-      home->SetProperty("LatestMusicVideo." + value + ".Thumb"       , item->GetArt("thumb"));
-      home->SetProperty("LatestMusicVideo." + value + ".Fanart"      , item->GetArt("fanart"));
+      home->SetProperty("LatestMusicVideo." + value + ".Thumb",
+                        item->GetArt(KODI::ART::TYPE::THUMB));
+      home->SetProperty("LatestMusicVideo." + value + ".Fanart",
+                        item->GetArt(KODI::ART::TYPE::FANART));
     }
   }
   for (; i < NUM_ITEMS; ++i)
@@ -214,7 +217,7 @@ bool CRecentlyAddedJob::UpdateMusic()
 
   musicdatabase.Open();
 
-  if (musicdatabase.GetRecentlyAddedAlbumSongs("musicdb://songs/", musicItems, NUM_ITEMS))
+  if (musicdatabase.GetRecentlyAddedAlbumSongs(KODI::MUSIC::DB_PATH::SONGS, musicItems, NUM_ITEMS))
   {
     int idAlbum = -1;
     std::string strAlbumThumb;
@@ -236,8 +239,8 @@ bool CRecentlyAddedJob::UpdateMusic()
 
         if (loader.LoadItem(item.get()))
         {
-          strAlbumThumb = item->GetArt("thumb");
-          strAlbumFanart = item->GetArt("fanart");
+          strAlbumThumb = item->GetArt(KODI::ART::TYPE::THUMB);
+          strAlbumFanart = item->GetArt(KODI::ART::TYPE::FANART);
         }
       }
 
@@ -286,14 +289,17 @@ bool CRecentlyAddedJob::UpdateMusic()
       {
         for (const auto& artitem : art)
         {
-          if (artitem.mediaType == MediaTypeAlbum && artitem.artType == "thumb")
+          if (artitem.mediaType == NameOf(KODI::MEDIA::TYPE::ALBUM) &&
+              artitem.artType == KODI::ART::TYPE::THUMB)
             strThumb = artitem.url;
-          else if (artitem.mediaType == MediaTypeArtist && artitem.artType == "fanart")
+          else if (artitem.mediaType == NameOf(KODI::MEDIA::TYPE::ARTIST) &&
+                   artitem.artType == KODI::ART::TYPE::FANART)
             strFanart = artitem.url;
         }
       }
 
-      std::string strDBpath = StringUtils::Format("musicdb://albums/{}/", album.idAlbum);
+      std::string strDBpath =
+          StringUtils::Format("{}{}/", KODI::MUSIC::DB_PATH::ALBUMS, album.idAlbum);
 
       home->SetProperty("LatestAlbum." + value + ".Title"   , album.strAlbum);
       home->SetProperty("LatestAlbum." + value + ".Year"    , album.strReleaseDate);
@@ -336,7 +342,7 @@ bool CRecentlyAddedJob::UpdateTotal()
   musicdatabase.Open();
 
   CMusicDbUrl musicUrl;
-  musicUrl.FromString("musicdb://artists/");
+  musicUrl.FromString(KODI::MUSIC::DB_PATH::ARTISTS);
   musicUrl.AddOption("albumartistsonly", !CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_MUSICLIBRARY_SHOWCOMPILATIONARTISTS));
 
   CFileItemList items;
@@ -346,33 +352,26 @@ bool CRecentlyAddedJob::UpdateTotal()
   if (items.Size() == 1 && items.Get(0)->HasProperty("total"))
     MusArtistTotals = static_cast<int>(items.Get(0)->GetProperty("total").asInteger());
 
-  int MusSongTotals   = atoi(musicdatabase.GetSingleValue("songview"       , "count(1)").c_str());
-  int MusAlbumTotals  = atoi(musicdatabase.GetSingleValue("songview"       , "count(distinct strAlbum)").c_str());
+  int MusSongTotals   = musicdatabase.GetSongsCount();
+  int MusAlbumTotals  = musicdatabase.GetAlbumNamesCount();
   musicdatabase.Close();
 
   videodatabase.Open();
-  int tvShowCount     = atoi(videodatabase.GetSingleValue("tvshow_view"     , "count(1)").c_str());
-  int movieTotals     = atoi(videodatabase.GetSingleValue("movie_view"      , "count(1)").c_str());
-  int movieWatched    = atoi(videodatabase.GetSingleValue("movie_view"      , "count(playCount)").c_str());
-  int MusVidTotals    = atoi(videodatabase.GetSingleValue("musicvideo_view" , "count(1)").c_str());
-  int MusVidWatched   = atoi(videodatabase.GetSingleValue("musicvideo_view" , "count(playCount)").c_str());
-  int EpWatched       = atoi(videodatabase.GetSingleValue("tvshow_view"     , "sum(watchedcount)").c_str());
-  int EpCount         = atoi(videodatabase.GetSingleValue("tvshow_view"     , "sum(totalcount)").c_str());
-  int TvShowsWatched  = atoi(videodatabase.GetSingleValue("tvshow_view"     , "sum(watchedcount = totalcount)").c_str());
+  const CVideoDatabase::Totals video{videodatabase.GetTotals()};
   videodatabase.Close();
 
-  home->SetProperty("TVShows.Count"         , tvShowCount);
-  home->SetProperty("TVShows.Watched"       , TvShowsWatched);
-  home->SetProperty("TVShows.UnWatched"     , tvShowCount - TvShowsWatched);
-  home->SetProperty("Episodes.Count"        , EpCount);
-  home->SetProperty("Episodes.Watched"      , EpWatched);
-  home->SetProperty("Episodes.UnWatched"    , EpCount-EpWatched);
-  home->SetProperty("Movies.Count"          , movieTotals);
-  home->SetProperty("Movies.Watched"        , movieWatched);
-  home->SetProperty("Movies.UnWatched"      , movieTotals - movieWatched);
-  home->SetProperty("MusicVideos.Count"     , MusVidTotals);
-  home->SetProperty("MusicVideos.Watched"   , MusVidWatched);
-  home->SetProperty("MusicVideos.UnWatched" , MusVidTotals - MusVidWatched);
+  home->SetProperty("TVShows.Count"         , video.tvShows);
+  home->SetProperty("TVShows.Watched"       , video.tvShowsWatched);
+  home->SetProperty("TVShows.UnWatched"     , video.tvShows - video.tvShowsWatched);
+  home->SetProperty("Episodes.Count"        , video.episodes);
+  home->SetProperty("Episodes.Watched"      , video.episodesWatched);
+  home->SetProperty("Episodes.UnWatched"    , video.episodes - video.episodesWatched);
+  home->SetProperty("Movies.Count"          , video.movies);
+  home->SetProperty("Movies.Watched"        , video.moviesWatched);
+  home->SetProperty("Movies.UnWatched"      , video.movies - video.moviesWatched);
+  home->SetProperty("MusicVideos.Count"     , video.musicVideos);
+  home->SetProperty("MusicVideos.Watched"   , video.musicVideosWatched);
+  home->SetProperty("MusicVideos.UnWatched" , video.musicVideos - video.musicVideosWatched);
   home->SetProperty("Music.SongsCount"      , MusSongTotals);
   home->SetProperty("Music.AlbumsCount"     , MusAlbumTotals);
   home->SetProperty("Music.ArtistsCount"    , MusArtistTotals);

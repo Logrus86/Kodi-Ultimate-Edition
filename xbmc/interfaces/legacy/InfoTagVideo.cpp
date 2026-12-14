@@ -11,12 +11,15 @@
 #include "AddonUtils.h"
 #include "ServiceBroker.h"
 #include "interfaces/legacy/Exception.h"
+#include "language/LanguageTag.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/SettingsComponent.h"
 #include "utils/StringUtils.h"
 #include "utils/log.h"
 
 #include <utility>
+
+using KODI::MEDIA::MediaTypeFromName;
 
 namespace XBMCAddon
 {
@@ -52,7 +55,8 @@ namespace XBMCAddon
                                          const String& codec /* = emptyString */,
                                          const String& stereoMode /* = emptyString */,
                                          const String& language /* = emptyString */,
-                                         const String& hdrType /* = emptyString */)
+                                         const String& hdrType /* = emptyString */,
+                                         const String& hdrDetail /* = emptyString */)
       : m_width(width),
         m_height(height),
         m_aspect(aspect),
@@ -60,7 +64,8 @@ namespace XBMCAddon
         m_codec(codec),
         m_stereoMode(stereoMode),
         m_language(language),
-        m_hdrType(hdrType)
+        m_hdrType(hdrType),
+        m_hdrDetail(hdrDetail)
     {
     }
 
@@ -73,8 +78,9 @@ namespace XBMCAddon
       streamDetail->m_iDuration = m_duration;
       streamDetail->m_strCodec = m_codec;
       streamDetail->m_strStereoMode = m_stereoMode;
-      streamDetail->m_strLanguage = m_language;
+      streamDetail->m_language = KODI::LANGUAGE::CLanguageTag::Parse(m_language);
       streamDetail->m_strHdrType = m_hdrType;
+      streamDetail->m_strHdrDetail = m_hdrDetail;
 
       return streamDetail;
     }
@@ -91,7 +97,7 @@ namespace XBMCAddon
       auto streamDetail = new CStreamDetailAudio();
       streamDetail->m_iChannels = m_channels;
       streamDetail->m_strCodec = m_codec;
-      streamDetail->m_strLanguage = m_language;
+      streamDetail->m_language = KODI::LANGUAGE::CLanguageTag::Parse(m_language);
 
       return streamDetail;
     }
@@ -104,9 +110,31 @@ namespace XBMCAddon
     CStreamDetailSubtitle* SubtitleStreamDetail::ToStreamDetailSubtitle() const
     {
       auto streamDetail = new CStreamDetailSubtitle();
-      streamDetail->m_strLanguage = m_language;
+      streamDetail->m_language = KODI::LANGUAGE::CLanguageTag::Parse(m_language);
 
       return streamDetail;
+    }
+
+    ContentGeometrySection::ContentGeometrySection(
+        const KODI::VIDEO::GEOMETRY::GeometrySection& section)
+      : m_section(section)
+    {
+    }
+
+    ContentGeometry::ContentGeometry(const KODI::VIDEO::GEOMETRY::EffectiveGeometry& geometry)
+      : m_geometry(geometry)
+    {
+    }
+
+    std::vector<ContentGeometrySection*> ContentGeometry::getSections() const
+    {
+      std::vector<ContentGeometrySection*> sections;
+      sections.reserve(m_geometry.sections.size());
+
+      for (const KODI::VIDEO::GEOMETRY::GeometrySection& section : m_geometry.sections)
+        sections.push_back(new ContentGeometrySection(section));
+
+      return sections;
     }
 
     InfoTagVideo::InfoTagVideo(bool offscreen /* = false */)
@@ -233,6 +261,11 @@ namespace XBMCAddon
       return actors;
     }
 
+    ContentGeometry* InfoTagVideo::getContentGeometry()
+    {
+      return new ContentGeometry(infoTag->ResolveContentGeometry());
+    }
+
     String InfoTagVideo::getFile()
     {
       return infoTag->m_strFile;
@@ -303,7 +336,7 @@ namespace XBMCAddon
 
     String InfoTagVideo::getOriginalLanguage()
     {
-      return infoTag->GetOriginalLanguage();
+      return infoTag->GetOriginalLanguage().ToString();
     }
 
     String InfoTagVideo::getPremiered()
@@ -753,13 +786,10 @@ namespace XBMCAddon
                                            const std::string& art_type,
                                            const std::string& preview,
                                            const std::string& referrer,
-                                           const std::string& cache,
-                                           bool post,
-                                           bool isgz,
                                            int season)
     {
       XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      addAvailableArtworkRaw(infoTag, url, art_type, preview, referrer, cache, post, isgz, season);
+      addAvailableArtworkRaw(infoTag, url, art_type, preview, referrer, season);
     }
 
     void InfoTagVideo::setAvailableFanart(const std::vector<Properties>& images)
@@ -893,13 +923,7 @@ namespace XBMCAddon
 
     bool InfoTagVideo::setOriginalLanguageRaw(CVideoInfoTag* infoTag, const String& language)
     {
-      if (!infoTag->SetOriginalLanguage(language,
-                                        CVideoInfoTag::LanguageTagSource::SOURCE_EXTERNAL))
-      {
-        CLog::LogF(LOGWARNING, "the language {} is not recognized", language);
-        return false;
-      }
-      return true;
+      return infoTag->SetOriginalLanguage(language);
     }
 
     void InfoTagVideo::setSortTitleRaw(CVideoInfoTag* infoTag, const String& sortTitle)
@@ -1037,7 +1061,7 @@ namespace XBMCAddon
 
     void InfoTagVideo::setMediaTypeRaw(CVideoInfoTag* infoTag, const String& mediaType)
     {
-      if (CMediaTypes::IsValidMediaType(mediaType))
+      if (KODI::MEDIA::IsMedia(MediaTypeFromName(mediaType)))
         infoTag->m_type = mediaType;
     }
 
@@ -1085,6 +1109,7 @@ namespace XBMCAddon
 
     void InfoTagVideo::addStreamRaw(CVideoInfoTag* infoTag, CStreamDetail* stream)
     {
+      stream->SetSource(CStreamDetail::EXTERNAL);
       infoTag->m_streamDetails.AddStream(stream);
     }
 
@@ -1098,13 +1123,9 @@ namespace XBMCAddon
                                               const std::string& art_type,
                                               const std::string& preview,
                                               const std::string& referrer,
-                                              const std::string& cache,
-                                              bool post,
-                                              bool isgz,
                                               int season)
     {
-      infoTag->m_strPictureURL.AddParsedUrl(url, art_type, preview, referrer, cache, post, isgz,
-                                            season);
+      infoTag->m_strPictureURL.AddParsedUrl(url, art_type, preview, referrer, season);
     }
 
     void InfoTagVideo::setAvailableFanartRaw(CVideoInfoTag* infoTag,

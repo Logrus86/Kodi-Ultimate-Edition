@@ -33,6 +33,7 @@
 #include "windowing/GraphicContext.h"
 #include "windowing/WindowSystemFactory.h"
 
+#import "platform/darwin/ios-common/DarwinEmbedKeyboard.h"
 #import "platform/darwin/ios/IOSScreenManager.h"
 #import "platform/darwin/ios/XBMCController.h"
 
@@ -437,6 +438,11 @@ bool CWinSystemIOS::HasCursor()
   return false;
 }
 
+bool CWinSystemIOS::UseNativeKeyboard()
+{
+  return !CDarwinEmbedKeyboard::hasExternalKeyboard();
+}
+
 void CWinSystemIOS::NotifyAppActiveChange(bool bActivated)
 {
   if (bActivated && m_bWasFullScreenBeforeMinimize && !CServiceBroker::GetWinSystem()->GetGfxContext().IsFullScreenRoot())
@@ -475,7 +481,7 @@ CVEAGLContext CWinSystemIOS::GetEAGLContextObj()
 std::vector<std::string> CWinSystemIOS::GetConnectedOutputs()
 {
   std::vector<std::string> outputs;
-  outputs.emplace_back("Default");
+  outputs.emplace_back(OUTPUT_NAME_DEFAULT);
   outputs.emplace_back(CONST_TOUCHSCREEN);
   if ([[UIScreen screens] count] > 1)
   {

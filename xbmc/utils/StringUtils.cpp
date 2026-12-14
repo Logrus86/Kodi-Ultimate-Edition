@@ -29,10 +29,16 @@
 #endif
 
 #include "CharsetConverter.h"
-#include "LangInfo.h"
+#include "ServiceBroker.h"
 #include "StringUtils.h"
 #include "XBDateTime.h"
-#include "utils/RegExp.h"
+#include "language/LangInfo.h"
+#include "language/Language.h"
+#include "language/LanguageTag.h"
+#include "language/i18n/Collation.h"
+#include "resources/ResourcesComponent.h"
+#include "settings/AdvancedSettings.h"
+#include "settings/SettingsComponent.h"
 
 #include <algorithm>
 #include <array>
@@ -44,6 +50,7 @@
 #include <math.h>
 #include <numeric>
 #include <ranges>
+#include <span>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -83,8 +90,6 @@ T NumberFromSS(std::string_view str, T fallback)
   return 'a' <= c && c <= 'z' ? c - 'a' + 'A' : c;
 }
 } // unnamed namespace
-
-static constexpr const char* ADDON_GUID_RE = "^(\\{){0,1}[0-9a-fA-F]{8}\\-[0-9a-fA-F]{4}\\-[0-9a-fA-F]{4}\\-[0-9a-fA-F]{4}\\-[0-9a-fA-F]{12}(\\}){0,1}$";
 
 /* empty string for use in returns by ref */
 const std::string StringUtils::Empty = "";
@@ -431,7 +436,7 @@ void StringUtils::ToCapitalize(std::string& str) noexcept
 
 void StringUtils::ToCapitalize(std::wstring& str) noexcept
 {
-  const std::locale& loc = g_langInfo.GetSystemLocale();
+  const std::locale& loc = CServiceBroker::GetResourcesComponent().GetLangInfo().GetSystemLocale();
   bool isFirstLetter = true;
   for (std::wstring::iterator it = str.begin(); it < str.end(); ++it)
   {
@@ -542,36 +547,6 @@ std::string& StringUtils::RemoveDuplicatedSpacesAndTabs(std::string& str) noexce
       std::ranges::unique(str, [](char a, char b) { return a == ' ' && b == ' '; });
   str.erase(first, last);
   return str;
-}
-
-bool StringUtils::IsSpecialCharacter(char c) noexcept
-{
-  static constexpr std::string_view view(" .-_+,!'\"\t/\\*?#$%&@()[]{}");
-  return std::ranges::any_of(view, [c](char ch) { return ch == c; });
-}
-
-std::string StringUtils::ReplaceSpecialCharactersWithSpace(std::string_view str)
-{
-  std::string result;
-  bool prevCharWasSpecial = false;
-
-  for (char c : str)
-  {
-    if (IsSpecialCharacter(c))
-    {
-      if (!prevCharWasSpecial)
-      {
-        result += ' ';
-      }
-      prevCharWasSpecial = true;
-    }
-    else
-    {
-      result += c;
-      prevCharWasSpecial = false;
-    }
-  }
-  return result;
 }
 
 int StringUtils::Replace(std::string& str, char oldChar, char newChar) noexcept
@@ -767,19 +742,6 @@ std::vector<std::string> StringUtils::SplitMulti(std::span<const std::string> in
                                                  size_t iMaxStrings /*= 0*/)
 {
   return SplitMultiT(input, delimiters, iMaxStrings);
-}
-
-// returns the number of occurrences of strFind in strInput.
-int StringUtils::FindNumber(std::string_view strInput, std::string_view strFind) noexcept
-{
-  size_t pos = strInput.find(strFind, 0);
-  int numfound = 0;
-  while (pos != std::string::npos)
-  {
-    numfound++;
-    pos = strInput.find(strFind, pos + 1);
-  }
-  return numfound;
 }
 
 // Plane maps for MySQL utf8_general_ci (now known as utf8mb3_general_ci) collation
@@ -1023,8 +985,43 @@ static const uint16_t* const planemap[256] = {
 };
 // clang-format on
 
+namespace
+{
+// True when the accent-folding fallback is in use to mirror the utf8_general_ci ordering
+// of a configured MySQL/MariaDB database (see CLangInfo::UseLocaleCollation()). The SQL
+// ORDER BY path cannot apply any language-specific tailoring, so in-memory sorting must
+// stick to the plain folding weights to stay consistent with SQL-sorted results.
+static bool CollationMirrorsMySql()
+{
+  const auto settingsComponent = CServiceBroker::GetSettingsComponent();
+  if (!settingsComponent)
+    return false;
+  const auto advancedSettings = settingsComponent->GetAdvancedSettings();
+  if (!advancedSettings)
+    return false;
+  return StringUtils::EqualsNoCase(advancedSettings->m_databaseMusic.type, "mysql") ||
+         StringUtils::EqualsNoCase(advancedSettings->m_databaseVideo.type, "mysql");
+}
+} // namespace
+
 static wchar_t GetCollationWeight(const wchar_t& r)
 {
+  // Nordic languages order some accented vowels as distinct letters at the end of their
+  // alphabet rather than as accented variants of a/o (see I18N::NordicCollationWeight).
+  // Apply that override, when applicable, ahead of the generic accent-folding table below.
+  //
+  //! @todo: This is a temporary workaround for the lack of language-specific collation facets
+  //! on some platforms. It should be removed once all platforms have a proper collation facet
+  //! implementation for the configured language, and the fallback to accent folding is no
+  //! longer needed.
+  if (!CollationMirrorsMySql())
+  {
+    const wchar_t nordicWeight = KODI::LANGUAGE::I18N::NordicCollationWeight(
+        KODI::LANGUAGE::CLanguage::GetInstance().UI(), r);
+    if (nordicWeight != 0)
+      return nordicWeight;
+  }
+
   // Lookup the "weight" of a UTF8 char, equivalent lowercase ascii letter, in the plane map,
   // the character comparison value used by using "accent folding" collation utf8_general_ci
   // in MySQL (AKA utf8mb3_general_ci in MariaDB 10)
@@ -1043,6 +1040,7 @@ static wchar_t GetCollationWeight(const wchar_t& r)
 // See also the equivalent StringUtils::AlphaNumericCollation() for UFT8 data
 int64_t StringUtils::AlphaNumericCompare(std::wstring_view left, std::wstring_view right) noexcept
 {
+  auto& langInfo{CServiceBroker::GetResourcesComponent().GetLangInfo()};
   auto l{left.cbegin()};
   auto r{right.cbegin()};
   while (l != left.end() && r != right.end())
@@ -1099,7 +1097,7 @@ int64_t StringUtils::AlphaNumericCompare(std::wstring_view left, std::wstring_vi
         continue;
       }
     }
-    if (!g_langInfo.UseLocaleCollation())
+    if (!langInfo.UseLocaleCollation())
     {
       // Apply case sensitive accent folding collation to non-ascii chars.
       // This mimics utf8_general_ci collation, and provides simple collation of LATIN-1 chars
@@ -1117,7 +1115,7 @@ int64_t StringUtils::AlphaNumericCompare(std::wstring_view left, std::wstring_vi
 
     if (lc != rc)
     {
-      if (!g_langInfo.UseLocaleCollation())
+      if (!langInfo.UseLocaleCollation())
       {
         // Compare unicode (having applied accent folding collation to non-ascii chars).
         int i = wcsncmp(&lc, &rc, 1);
@@ -1128,7 +1126,7 @@ int64_t StringUtils::AlphaNumericCompare(std::wstring_view left, std::wstring_vi
         // Fetch collation facet from locale to do comparison of wide char although on some
         // platforms this is not language specific but just compares unicode
         const std::collate<wchar_t>& coll =
-            std::use_facet<std::collate<wchar_t>>(g_langInfo.GetSystemLocale());
+            std::use_facet<std::collate<wchar_t>>(langInfo.GetSystemLocale());
         int cmp_res = coll.compare(&lc, &lc + 1, &rc, &rc + 1);
         if (cmp_res != 0)
           return cmp_res;
@@ -1208,6 +1206,7 @@ int StringUtils::AlphaNumericCollation(int nKey1,
                                        int nKey2,
                                        const void* pKey2) noexcept
 {
+  auto& langInfo{CServiceBroker::GetResourcesComponent().GetLangInfo()};
   // Get exact matches of shorter text to start of larger test fast
   int n = std::min(nKey1, nKey2);
   int r = memcmp(pKey1, pKey2, n);
@@ -1284,7 +1283,7 @@ int StringUtils::AlphaNumericCollation(int nKey1,
     i += bytes;
     rc = UTF8ToUnicode(&zB[j], nKey2 - j, bytes);
     j += bytes;
-    if (!g_langInfo.UseLocaleCollation())
+    if (!langInfo.UseLocaleCollation())
     {
       // Apply case sensitive accent folding collation to non-ascii chars.
       // This mimics utf8_general_ci collation, and provides simple collation of LATIN-1 chars
@@ -1302,7 +1301,7 @@ int StringUtils::AlphaNumericCollation(int nKey1,
 
     if (lc != rc)
     {
-      if (!g_langInfo.UseLocaleCollation() || (lc <= 128 && rc <= 128))
+      if (!langInfo.UseLocaleCollation() || (lc <= 128 && rc <= 128))
         // Compare unicode (having applied accent folding collation to non-ascii chars).
         return static_cast<int>(lc) - static_cast<int>(rc);
       else
@@ -1310,7 +1309,7 @@ int StringUtils::AlphaNumericCollation(int nKey1,
         // Fetch collation facet from locale to do comparison of wide char although on some
         // platforms this is not language specific but just compares unicode
         const std::collate<wchar_t>& coll =
-            std::use_facet<std::collate<wchar_t>>(g_langInfo.GetSystemLocale());
+            std::use_facet<std::collate<wchar_t>>(langInfo.GetSystemLocale());
         int cmp_res = coll.compare(&lc, &lc + 1, &rc, &rc + 1);
         if (cmp_res != 0)
           return cmp_res;
@@ -1691,13 +1690,6 @@ std::string StringUtils::CreateUUID()
 #endif
 }
 
-bool StringUtils::ValidateUUID(const std::string &uuid)
-{
-  CRegExp guidRE;
-  guidRE.RegComp(ADDON_GUID_RE);
-  return (guidRE.RegFind(uuid.c_str()) == 0);
-}
-
 double StringUtils::CompareFuzzy(std::string_view left, std::string_view right) noexcept
 {
   return (0.5 + fmemcmp(left.data(), left.size(), right.data(), right.size()) *
@@ -1899,7 +1891,7 @@ bool StringUtils::Contains(std::string_view str,
 
 const std::locale& StringUtils::GetOriginalLocale() noexcept
 {
-  return g_langInfo.GetOriginalLocale();
+  return CServiceBroker::GetResourcesComponent().GetLangInfo().GetOriginalLocale();
 }
 
 std::string StringUtils::CreateFromCString(const char* cstr)

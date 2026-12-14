@@ -14,6 +14,7 @@
 #include "addons/IAddon.h"
 #include "addons/addoninfo/AddonInfo.h"
 #include "addons/addoninfo/AddonType.h"
+#include "filesystem/AddonsPaths.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
 #include "messaging/helpers/DialogHelper.h"
@@ -59,12 +60,12 @@ void CAddonSystemSettings::OnSettingAction(const std::shared_ptr<const CSetting>
 {
   if (setting->GetId() == CSettings::SETTING_ADDONS_MANAGE_DEPENDENCIES)
   {
-    std::vector<std::string> params{"addons://dependencies/", "return"};
+    std::vector<std::string> params{KODI::ADDONS::DEPENDENCIES, "return"};
     CServiceBroker::GetGUI()->GetWindowManager().ActivateWindow(WINDOW_ADDON_BROWSER, params);
   }
   else if (setting->GetId() == CSettings::SETTING_ADDONS_SHOW_RUNNING)
   {
-    std::vector<std::string> params{"addons://running/", "return"};
+    std::vector<std::string> params{KODI::ADDONS::RUNNING, "return"};
     CServiceBroker::GetGUI()->GetWindowManager().ActivateWindow(WINDOW_ADDON_BROWSER, params);
   }
   else if (setting->GetId() == CSettings::SETTING_ADDONS_REMOVE_ORPHANED_DEPENDENCIES)
@@ -105,9 +106,19 @@ bool CAddonSystemSettings::GetActive(AddonType type, AddonPtr& addon) const
   auto it = activeSettings.find(type);
   if (it != activeSettings.end())
   {
-    auto settingValue = CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(it->second);
-    return CServiceBroker::GetAddonMgr().GetAddon(settingValue, addon, type,
-                                                  OnlyEnabled::CHOICE_YES);
+    const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+    const CAddonMgr& addons = CServiceBroker::GetAddonMgr();
+    const std::string settingValue = settings->GetString(it->second);
+    if (addons.GetAddon(settingValue, addon, type, OnlyEnabled::CHOICE_YES))
+      return true;
+
+    // An add-on that is no longer installed at all, as one Kodi no longer comes with, gives way to
+    // the setting's default
+    if (settingValue.empty() || addons.IsAddonInstalled(settingValue))
+      return false;
+    const auto setting =
+        std::dynamic_pointer_cast<const CSettingString>(settings->GetSetting(it->second));
+    return setting && addons.GetAddon(setting->GetDefault(), addon, type, OnlyEnabled::CHOICE_YES);
   }
   return false;
 }

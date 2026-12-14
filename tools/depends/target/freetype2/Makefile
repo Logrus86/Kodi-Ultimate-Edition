@@ -1,6 +1,7 @@
 include ../../Makefile.include FREETYPE2-VERSION ../../download-files.include
 DEPS = ../../Makefile.include Makefile FREETYPE2-VERSION ../../download-files.include \
-                                        01-darwinembedded-incorrecttoolchain.patch
+                                        01-darwinembedded-incorrecttoolchain.patch \
+                                        02-darwinembedded-exec-program.patch
 
 # explicitly disable PNG and ZLIB due to Apple platforms causing failures
 # with pkg-config not finding zlib due to no .pc when using system zlib
@@ -8,7 +9,9 @@ DEPS = ../../Makefile.include Makefile FREETYPE2-VERSION ../../download-files.in
 CMAKE_OPTIONS=-DBUILD_SHARED_LIBS=OFF \
               -DFT_REQUIRE_BZIP2=ON \
               -DFT_REQUIRE_HARFBUZZ=ON \
+              -DFT_DYNAMIC_HARFBUZZ=OFF \
               -DFT_DISABLE_BROTLI=ON \
+              -DFT_DISABLE_HVF=ON \
               -DFT_DISABLE_PNG=ON \
               -DFT_DISABLE_ZLIB=ON
 

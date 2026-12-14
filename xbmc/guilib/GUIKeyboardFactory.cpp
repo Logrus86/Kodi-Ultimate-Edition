@@ -13,6 +13,7 @@
 #include "GUIWindowManager.h"
 #include "ServiceBroker.h"
 #include "dialogs/GUIDialogKeyboardGeneric.h"
+#include "dialogs/GUIDialogKeyboardTouch.h"
 #include "messaging/ApplicationMessenger.h"
 #include "messaging/helpers/DialogOKHelper.h"
 #include "resources/LocalizeStrings.h"
@@ -22,11 +23,7 @@
 #include "utils/Digest.h"
 #include "utils/StringUtils.h"
 #include "utils/Variant.h"
-#if defined(TARGET_DARWIN_EMBEDDED)
-#include "dialogs/GUIDialogKeyboardTouch.h"
-
-#include "platform/darwin/ios-common/DarwinEmbedKeyboard.h"
-#endif
+#include "windowing/WinSystem.h"
 
 using namespace KODI::MESSAGING;
 using KODI::UTILITY::CDigest;
@@ -90,24 +87,14 @@ bool CGUIKeyboardFactory::ShowAndGetInput(std::string& aTextString,
     headingStr = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(
         (uint32_t)heading.asInteger());
 
-  bool useKodiKeyboard = true;
-#if defined(TARGET_DARWIN_EMBEDDED)
-#if defined(TARGET_DARWIN_TVOS)
-  useKodiKeyboard = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
-      CSettings::SETTING_INPUT_TVOSUSEKODIKEYBOARD);
-#else
-  useKodiKeyboard = CDarwinEmbedKeyboard::hasExternalKeyboard();
-#endif // defined(TARGET_DARWIN_TVOS)
-#endif
+  const bool useKodiKeyboard = !CServiceBroker::GetWinSystem()->UseNativeKeyboard();
 
   auto& winManager = CServiceBroker::GetGUI()->GetWindowManager();
   CGUIKeyboard* kb = nullptr;
   if (useKodiKeyboard)
     kb = winManager.GetWindow<CGUIDialogKeyboardGeneric>(WINDOW_DIALOG_KEYBOARD);
-#if defined(TARGET_DARWIN_EMBEDDED)
-  else
+  else if (!g_activeKeyboard) // one input at a time
     kb = winManager.GetWindow<CGUIDialogKeyboardTouch>(WINDOW_DIALOG_KEYBOARD_TOUCH);
-#endif // defined(TARGET_DARWIN_EMBEDDED)
 
   if (kb)
   {
@@ -150,9 +137,10 @@ bool CGUIKeyboardFactory::ShowAndGetNewPassword(std::string& newPassword, unsign
 
 bool CGUIKeyboardFactory::ShowAndGetFilter(std::string &filter, bool searching, unsigned int autoCloseMs /* = 0 */)
 {
+  const FILTERING previous = m_filtering;
   m_filtering = searching ? FILTERING_SEARCH : FILTERING_CURRENT;
   bool ret = ShowAndGetInput(filter, searching ? 16017 : 16028, true, false, autoCloseMs);
-  m_filtering = FILTERING_NONE;
+  m_filtering = previous;
   return ret;
 }
 

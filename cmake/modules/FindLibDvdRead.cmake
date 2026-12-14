@@ -25,17 +25,17 @@ if(NOT TARGET LIBRARY::${CMAKE_FIND_PACKAGE_NAME})
                 "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/02-all-disablesymlink.patch")
 
     if(WIN32 OR WINDOWS_STORE)
-      list(APPEND patches "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/03-win-add_defines.patch"
-                          "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/04-win-uwp_compat.patch"
+      list(APPEND patches "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/04-win-uwp_compat.patch"
                           "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/05-win-remove_stat.patch"
-                          "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/06-win-remove_config_h.patch"
-                          "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/08-win-ssize_t.patch")
+                          "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/09-win-file_win32-unistd.patch")
 
       create_module_dev_env()
     endif()
 
     if(CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-      list(APPEND patches "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/07-emscripten-bswap.patch")
+      list(APPEND patches "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/07-emscripten-bswap.patch"
+                          # Remove when bumping to 7.1.2
+                          "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/10-emscripten-off64.patch")
     endif()
 
     generate_patchcommand("${patches}")
@@ -46,7 +46,12 @@ if(NOT TARGET LIBRARY::${CMAKE_FIND_PACKAGE_NAME})
 
     if("webos" IN_LIST CORE_PLATFORM_NAME_LC)
       # PATH_MAX not defined in limits.h. Just match windows size libdvdcss uses.
-      set(${${CMAKE_FIND_PACKAGE_NAME}_MODULE}_C_FLAGS "-DPATH_MAX=2048")
+      # webos sysroot is glibc 2.12, which predates _DEFAULT_SOURCE (glibc 2.19). The
+      # libdvd* libraries build with -std=c17, so __STRICT_ANSI__ suppresses the
+      # _BSD_SOURCE/_SVID_SOURCE defaults and strdup/realpath/strcasecmp are never
+      # declared. Define _BSD_SOURCE explicitly to restore them.
+      # Append, as -D_XBMC set above selects the kodi code paths in dvd_reader.c
+      string(APPEND ${${CMAKE_FIND_PACKAGE_NAME}_MODULE}_C_FLAGS " -DPATH_MAX=2048 -D_BSD_SOURCE")
     endif()
 
     if(${CMAKE_VERSION} VERSION_GREATER_EQUAL 3.26)

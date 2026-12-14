@@ -42,6 +42,7 @@ set(package_files strings.xml
                   src/XBMCJsonRPC.java
                   src/XBMCMainView.java
                   src/XBMCMediaSession.java
+                  src/XBMCNativeKeyboard.java
                   src/XBMCRecommendationBuilder.java
                   src/XBMCSearchableActivity.java
                   src/XBMCSettingsContentObserver.java
@@ -50,6 +51,8 @@ set(package_files strings.xml
                   src/XBMCFile.java
                   src/XBMCTextureCache.java
                   src/XBMCURIUtils.java
+                  src/KodiDeepLinkActivity.java
+                  src/RestartActivity.java
                   src/channels/SyncChannelJobService.java
                   src/channels/SyncProgramsJobService.java
                   src/channels/model/XBMCDatabase.java
@@ -66,6 +69,7 @@ set(package_files strings.xml
                   src/interfaces/XBMCDisplayManagerDisplayListener.java
                   src/interfaces/XBMCSpeechRecognitionListener.java
                   src/interfaces/XBMCConnectivityManagerNetworkCallback.java
+                  src/interfaces/XBMCMediaCodecCallback.java
                   src/model/TVEpisode.java
                   src/model/Movie.java
                   src/model/TVShow.java

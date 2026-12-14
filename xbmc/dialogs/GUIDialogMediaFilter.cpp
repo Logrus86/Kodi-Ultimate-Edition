@@ -16,9 +16,8 @@
 #include "XBDateTime.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
-#include "music/MusicDatabase.h"
-#include "music/MusicDbUrl.h"
-#include "playlists/SmartPlayList.h"
+#include "media/LibraryQuery.h"
+#include "media/LibraryQueryDatabase.h"
 #include "resources/LocalizeStrings.h"
 #include "resources/ResourcesComponent.h"
 #include "settings/SettingUtils.h"
@@ -29,8 +28,6 @@
 #include "utils/StringUtils.h"
 #include "utils/Variant.h"
 #include "utils/log.h"
-#include "video/VideoDatabase.h"
-#include "video/VideoDbUrl.h"
 
 #include <algorithm>
 
@@ -51,96 +48,100 @@ using namespace KODI;
 
 using enum CDatabaseQueryRule::SearchOperator;
 
+namespace
+{
+//! In the label column, the label the field has everywhere
+constexpr uint32_t FIELD_LABEL = 0;
+} // namespace
+
 // clang-format off
 static const CGUIDialogMediaFilter::Filter filterList[] = {
-  {      "movies",          Field::TITLE,   556,  SettingType::String,   "edit",   "string",   OPERATOR_CONTAINS },
-  {      "movies",         Field::RATING,   563,  SettingType::Number,  "range",  "number",   OPERATOR_BETWEEN },
-  {      "movies",    Field::USER_RATING, 38018, SettingType::Integer,  "range",  "integer",  OPERATOR_BETWEEN },
-  {      "movies",    Field::IN_PROGRESS,   575, SettingType::Integer, "toggle", "",         OPERATOR_FALSE },
-  {      "movies",           Field::YEAR,   562, SettingType::Integer,  "range",  "integer",  OPERATOR_BETWEEN },
-  {      "movies",            Field::TAG, 20459,    SettingType::List,   "list",   "string",   OPERATOR_EQUALS },
-  {      "movies",          Field::GENRE,   515,    SettingType::List,   "list",   "string",   OPERATOR_EQUALS },
-  {      "movies",          Field::ACTOR, 20337,    SettingType::List,   "list",   "string",   OPERATOR_EQUALS },
-  {      "movies",       Field::DIRECTOR, 20339,    SettingType::List,   "list",   "string",   OPERATOR_EQUALS },
-  {      "movies",         Field::STUDIO,   572,    SettingType::List,   "list",   "string",   OPERATOR_EQUALS },
+  {       MEDIA::TYPE::MOVIE,          Field::TITLE, FIELD_LABEL,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
+  {       MEDIA::TYPE::MOVIE,         Field::RATING, FIELD_LABEL,  SettingType::Number,  "range",  "number",  OPERATOR_BETWEEN },
+  {       MEDIA::TYPE::MOVIE,    Field::USER_RATING, FIELD_LABEL, SettingType::Integer,  "range", "integer",  OPERATOR_BETWEEN },
+  {       MEDIA::TYPE::MOVIE,    Field::IN_PROGRESS, FIELD_LABEL, SettingType::Integer, "toggle",        "",    OPERATOR_FALSE },
+  {       MEDIA::TYPE::MOVIE,           Field::YEAR, FIELD_LABEL, SettingType::Integer,  "range", "integer",  OPERATOR_BETWEEN },
+  {       MEDIA::TYPE::MOVIE,            Field::TAG, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
+  {       MEDIA::TYPE::MOVIE,          Field::GENRE, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
+  {       MEDIA::TYPE::MOVIE,          Field::ACTOR, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
+  {       MEDIA::TYPE::MOVIE,       Field::DIRECTOR, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
+  {       MEDIA::TYPE::MOVIE,         Field::STUDIO, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
 
-  {     "tvshows",          Field::TITLE,   556,  SettingType::String,   "edit",  "string",   OPERATOR_CONTAINS },
-  {     "tvshows",         Field::RATING,   563,  SettingType::Number,  "range",  "number",   OPERATOR_BETWEEN },
-  {     "tvshows",    Field::USER_RATING, 38018, SettingType::Integer,  "range", "integer",  OPERATOR_BETWEEN },
-  {     "tvshows",    Field::IN_PROGRESS,   575, SettingType::Integer, "toggle",        "",         OPERATOR_FALSE },
-  {     "tvshows",           Field::YEAR,   562, SettingType::Integer,  "range", "integer",  OPERATOR_BETWEEN },
-  {     "tvshows",            Field::TAG, 20459,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
-  {     "tvshows",          Field::GENRE,   515,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
-  {     "tvshows",          Field::ACTOR, 20337,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
-  {     "tvshows",       Field::DIRECTOR, 20339,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
-  {     "tvshows",         Field::STUDIO,   572,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
+  {     MEDIA::TYPE::TV_SHOW,          Field::TITLE, FIELD_LABEL,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
+  {     MEDIA::TYPE::TV_SHOW,         Field::RATING, FIELD_LABEL,  SettingType::Number,  "range",  "number",  OPERATOR_BETWEEN },
+  {     MEDIA::TYPE::TV_SHOW,    Field::USER_RATING, FIELD_LABEL, SettingType::Integer,  "range", "integer",  OPERATOR_BETWEEN },
+  {     MEDIA::TYPE::TV_SHOW,    Field::IN_PROGRESS, FIELD_LABEL, SettingType::Integer, "toggle",        "",    OPERATOR_FALSE },
+  {     MEDIA::TYPE::TV_SHOW,           Field::YEAR, FIELD_LABEL, SettingType::Integer,  "range", "integer",  OPERATOR_BETWEEN },
+  {     MEDIA::TYPE::TV_SHOW,            Field::TAG, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
+  {     MEDIA::TYPE::TV_SHOW,          Field::GENRE, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
+  {     MEDIA::TYPE::TV_SHOW,          Field::ACTOR, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
+  {     MEDIA::TYPE::TV_SHOW,       Field::DIRECTOR, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
+  {     MEDIA::TYPE::TV_SHOW,         Field::STUDIO, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
 
-  {    "episodes",          Field::TITLE,   556,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
-  {    "episodes",         Field::RATING,   563,  SettingType::Number,  "range",  "number",  OPERATOR_BETWEEN },
-  {    "episodes",    Field::USER_RATING, 38018, SettingType::Integer,  "range", "integer",  OPERATOR_BETWEEN },
-  {    "episodes",       Field::AIR_DATE, 20416, SettingType::Integer,  "range",    "date",  OPERATOR_BETWEEN },
-  {    "episodes",    Field::IN_PROGRESS,   575, SettingType::Integer, "toggle",        "",    OPERATOR_FALSE },
-  {    "episodes",          Field::ACTOR, 20337,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
-  {    "episodes",       Field::DIRECTOR, 20339,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
+  {     MEDIA::TYPE::EPISODE,          Field::TITLE, FIELD_LABEL,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
+  {     MEDIA::TYPE::EPISODE,         Field::RATING, FIELD_LABEL,  SettingType::Number,  "range",  "number",  OPERATOR_BETWEEN },
+  {     MEDIA::TYPE::EPISODE,    Field::USER_RATING, FIELD_LABEL, SettingType::Integer,  "range", "integer",  OPERATOR_BETWEEN },
+  {     MEDIA::TYPE::EPISODE,       Field::AIR_DATE, FIELD_LABEL, SettingType::Integer,  "range",    "date",  OPERATOR_BETWEEN },
+  {     MEDIA::TYPE::EPISODE,    Field::IN_PROGRESS, FIELD_LABEL, SettingType::Integer, "toggle",        "",    OPERATOR_FALSE },
+  {     MEDIA::TYPE::EPISODE,          Field::ACTOR, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
+  {     MEDIA::TYPE::EPISODE,       Field::DIRECTOR, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
 
-  { "musicvideos",          Field::TITLE,   556,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
-  { "musicvideos",         Field::RATING,   563,  SettingType::Number,  "range",  "number",  OPERATOR_BETWEEN },
-  { "musicvideos",    Field::USER_RATING, 38018, SettingType::Integer,  "range", "integer",  OPERATOR_BETWEEN },
-  { "musicvideos",         Field::ARTIST,   557,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
-  { "musicvideos",          Field::ALBUM,   558,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
-  { "musicvideos",           Field::YEAR,   562, SettingType::Integer,  "range", "integer",  OPERATOR_BETWEEN },
-  { "musicvideos",            Field::TAG, 20459,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
-  { "musicvideos",          Field::GENRE,   515,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
-  { "musicvideos",       Field::DIRECTOR, 20339,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
-  { "musicvideos",         Field::STUDIO,   572,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
+  { MEDIA::TYPE::MUSIC_VIDEO,          Field::TITLE, FIELD_LABEL,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
+  { MEDIA::TYPE::MUSIC_VIDEO,         Field::RATING, FIELD_LABEL,  SettingType::Number,  "range",  "number",  OPERATOR_BETWEEN },
+  { MEDIA::TYPE::MUSIC_VIDEO,    Field::USER_RATING, FIELD_LABEL, SettingType::Integer,  "range", "integer",  OPERATOR_BETWEEN },
+  { MEDIA::TYPE::MUSIC_VIDEO,         Field::ARTIST, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
+  { MEDIA::TYPE::MUSIC_VIDEO,          Field::ALBUM, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
+  { MEDIA::TYPE::MUSIC_VIDEO,           Field::YEAR, FIELD_LABEL, SettingType::Integer,  "range", "integer",  OPERATOR_BETWEEN },
+  { MEDIA::TYPE::MUSIC_VIDEO,            Field::TAG, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
+  { MEDIA::TYPE::MUSIC_VIDEO,          Field::GENRE, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
+  { MEDIA::TYPE::MUSIC_VIDEO,       Field::DIRECTOR, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
+  { MEDIA::TYPE::MUSIC_VIDEO,         Field::STUDIO, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
 
-  {     "artists",         Field::ARTIST,   557,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
-  {     "artists",         Field::SOURCE, 39030,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
-  {     "artists",          Field::GENRE,   515,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
-  {     "artists",          Field::MOODS,   175,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
-  {     "artists",         Field::STYLES,   176,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
-  {     "artists",    Field::INSTRUMENTS, 21892,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
-  {     "artists",    Field::ARTIST_TYPE,   564,  SettingType::String,   "edit",  "string",   OPERATOR_EQUALS },
-  {     "artists",         Field::GENDER, 39025,  SettingType::String,   "edit",  "string",   OPERATOR_EQUALS },
-  {     "artists", Field::DISAMBIGUATION, 39026,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
-  {     "artists",      Field::BIOGRAPHY, 21887,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
-  {     "artists",           Field::BORN, 21893,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
-  {     "artists",    Field::BAND_FORMED, 21894,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
-  {     "artists",      Field::DISBANDED, 21896,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
-  {     "artists",           Field::DIED, 21897,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
+  {      MEDIA::TYPE::ARTIST,         Field::ARTIST, FIELD_LABEL,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
+  {      MEDIA::TYPE::ARTIST,         Field::SOURCE, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
+  {      MEDIA::TYPE::ARTIST,          Field::GENRE, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
+  {      MEDIA::TYPE::ARTIST,          Field::MOODS, FIELD_LABEL,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
+  {      MEDIA::TYPE::ARTIST,         Field::STYLES, FIELD_LABEL,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
+  {      MEDIA::TYPE::ARTIST,    Field::INSTRUMENTS, FIELD_LABEL,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
+  {      MEDIA::TYPE::ARTIST,    Field::ARTIST_TYPE, FIELD_LABEL,  SettingType::String,   "edit",  "string",   OPERATOR_EQUALS },
+  {      MEDIA::TYPE::ARTIST,         Field::GENDER, FIELD_LABEL,  SettingType::String,   "edit",  "string",   OPERATOR_EQUALS },
+  {      MEDIA::TYPE::ARTIST, Field::DISAMBIGUATION, FIELD_LABEL,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
+  {      MEDIA::TYPE::ARTIST,      Field::BIOGRAPHY, FIELD_LABEL,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
+  {      MEDIA::TYPE::ARTIST,           Field::BORN, FIELD_LABEL,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
+  {      MEDIA::TYPE::ARTIST,    Field::BAND_FORMED, FIELD_LABEL,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
+  {      MEDIA::TYPE::ARTIST,      Field::DISBANDED, FIELD_LABEL,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
+  {      MEDIA::TYPE::ARTIST,           Field::DIED, FIELD_LABEL,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
 
-  {      "albums",          Field::ALBUM,   556,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
-  {      "albums",     Field::DISC_TITLE, 38076,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
-  {      "albums",   Field::ALBUM_ARTIST,   566,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
-  {      "albums",         Field::SOURCE, 39030,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
-  {      "albums",         Field::RATING,   563,  SettingType::Number,  "range",  "number",  OPERATOR_BETWEEN },
-  {      "albums",    Field::USER_RATING, 38018, SettingType::Integer,  "range", "integer",  OPERATOR_BETWEEN },
-  {      "albums",     Field::ALBUM_TYPE,   564,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
-  {      "albums",           Field::YEAR,   562, SettingType::Integer,  "range", "integer",  OPERATOR_BETWEEN },
-  {      "albums",          Field::GENRE,   515,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
-  {      "albums",    Field::MUSIC_LABEL, 21899,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
-  {      "albums",    Field::COMPILATION,   204, SettingType::Boolean, "toggle",        "",    OPERATOR_FALSE },
-  {      "albums",      Field::IS_BOXSET, 38074, SettingType::Boolean, "toggle",        "",    OPERATOR_FALSE },
-  {      "albums",      Field::ORIG_YEAR, 38078,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
+  {       MEDIA::TYPE::ALBUM,          Field::ALBUM,         556,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
+  {       MEDIA::TYPE::ALBUM,     Field::DISC_TITLE, FIELD_LABEL,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
+  {       MEDIA::TYPE::ALBUM,   Field::ALBUM_ARTIST, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
+  {       MEDIA::TYPE::ALBUM,         Field::SOURCE, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
+  {       MEDIA::TYPE::ALBUM,         Field::RATING, FIELD_LABEL,  SettingType::Number,  "range",  "number",  OPERATOR_BETWEEN },
+  {       MEDIA::TYPE::ALBUM,    Field::USER_RATING, FIELD_LABEL, SettingType::Integer,  "range", "integer",  OPERATOR_BETWEEN },
+  {       MEDIA::TYPE::ALBUM,     Field::ALBUM_TYPE, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
+  {       MEDIA::TYPE::ALBUM,           Field::YEAR, FIELD_LABEL, SettingType::Integer,  "range", "integer",  OPERATOR_BETWEEN },
+  {       MEDIA::TYPE::ALBUM,          Field::GENRE, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
+  {       MEDIA::TYPE::ALBUM,    Field::MUSIC_LABEL, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
+  {       MEDIA::TYPE::ALBUM,    Field::COMPILATION, FIELD_LABEL, SettingType::Boolean, "toggle",        "",    OPERATOR_FALSE },
+  {       MEDIA::TYPE::ALBUM,      Field::IS_BOXSET, FIELD_LABEL, SettingType::Boolean, "toggle",        "",    OPERATOR_FALSE },
+  {       MEDIA::TYPE::ALBUM,      Field::ORIG_YEAR, FIELD_LABEL,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
 
-  {       "songs",          Field::TITLE,   556,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
-  {       "songs",          Field::ALBUM,   558,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
-  {       "songs",     Field::DISC_TITLE, 38076,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
-  {       "songs",         Field::ARTIST,   557,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
-  {       "songs",           Field::TIME,   180, SettingType::Integer,  "range",    "time",  OPERATOR_BETWEEN },
-  {       "songs",         Field::RATING,   563,  SettingType::Number,  "range",  "number",  OPERATOR_BETWEEN },
-  {       "songs",    Field::USER_RATING, 38018, SettingType::Integer,  "range", "integer",  OPERATOR_BETWEEN },
-  {       "songs",           Field::YEAR,   562, SettingType::Integer,  "range", "integer",  OPERATOR_BETWEEN },
-  {       "songs",          Field::GENRE,   515,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
-  {       "songs",      Field::PLAYCOUNT,   567, SettingType::Integer,  "range", "integer",  OPERATOR_BETWEEN },
-  {       "songs",         Field::SOURCE, 39030,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS }
+  {        MEDIA::TYPE::SONG,          Field::TITLE, FIELD_LABEL,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
+  {        MEDIA::TYPE::SONG,          Field::ALBUM, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
+  {        MEDIA::TYPE::SONG,     Field::DISC_TITLE, FIELD_LABEL,  SettingType::String,   "edit",  "string", OPERATOR_CONTAINS },
+  {        MEDIA::TYPE::SONG,         Field::ARTIST, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
+  {        MEDIA::TYPE::SONG,           Field::TIME, FIELD_LABEL, SettingType::Integer,  "range",    "time",  OPERATOR_BETWEEN },
+  {        MEDIA::TYPE::SONG,         Field::RATING, FIELD_LABEL,  SettingType::Number,  "range",  "number",  OPERATOR_BETWEEN },
+  {        MEDIA::TYPE::SONG,    Field::USER_RATING, FIELD_LABEL, SettingType::Integer,  "range", "integer",  OPERATOR_BETWEEN },
+  {        MEDIA::TYPE::SONG,           Field::YEAR, FIELD_LABEL, SettingType::Integer,  "range", "integer",  OPERATOR_BETWEEN },
+  {        MEDIA::TYPE::SONG,          Field::GENRE, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS },
+  {        MEDIA::TYPE::SONG,      Field::PLAYCOUNT, FIELD_LABEL, SettingType::Integer,  "range", "integer",  OPERATOR_BETWEEN },
+  {        MEDIA::TYPE::SONG,         Field::SOURCE, FIELD_LABEL,    SettingType::List,   "list",  "string",   OPERATOR_EQUALS }
 };
 // clang-format on
 
 CGUIDialogMediaFilter::CGUIDialogMediaFilter()
-  : CGUIDialogSettingsManualBase(WINDOW_DIALOG_MEDIA_FILTER, "DialogSettings.xml"),
-    m_dbUrl(NULL),
-    m_filter(NULL)
+  : CGUIDialogSettingsManualBase(WINDOW_DIALOG_MEDIA_FILTER, "DialogSettings.xml")
 { }
 
 CGUIDialogMediaFilter::~CGUIDialogMediaFilter()
@@ -157,7 +158,7 @@ bool CGUIDialogMediaFilter::OnMessage(CGUIMessage& message)
       if (message.GetSenderId()== CONTROL_CLEAR_BUTTON)
       {
         m_filter->Reset();
-        m_filter->SetType(m_mediaType);
+        m_filter->SetType(m_queryType);
 
         for (auto& filter : m_filters)
         {
@@ -192,10 +193,10 @@ bool CGUIDialogMediaFilter::OnMessage(CGUIMessage& message)
 }
 
 void CGUIDialogMediaFilter::ShowAndEditMediaFilter(const std::string& path,
-                                                   PLAYLIST::CSmartPlaylist& filter)
+                                                   MEDIA::CLibraryQuery& filter)
 {
   CGUIDialogMediaFilter *dialog = CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogMediaFilter>(WINDOW_DIALOG_MEDIA_FILTER);
-  if (dialog == NULL)
+  if (dialog == nullptr)
     return;
 
   // initialize and show the dialog
@@ -240,7 +241,7 @@ void CGUIDialogMediaFilter::OnSettingChanged(const std::shared_ptr<const CSettin
     std::string value = setting->ToString();
     if (!value.empty())
     {
-      if (filter.rule == NULL)
+      if (filter.rule == nullptr)
         filter.rule = AddRule(filter.field, filter.ruleOperator);
       filter.rule->m_parameter.clear();
       filter.rule->m_parameter.push_back(value);
@@ -255,7 +256,7 @@ void CGUIDialogMediaFilter::OnSettingChanged(const std::shared_ptr<const CSettin
     {
       const CDatabaseQueryRule::SearchOperator ruleOperator =
           choice == CHECK_YES ? OPERATOR_TRUE : OPERATOR_FALSE;
-      if (filter.rule == NULL)
+      if (filter.rule == nullptr)
         filter.rule = AddRule(filter.field, ruleOperator);
       else
         filter.rule->m_operator = ruleOperator;
@@ -268,7 +269,7 @@ void CGUIDialogMediaFilter::OnSettingChanged(const std::shared_ptr<const CSettin
     std::vector<CVariant> values = CSettingUtils::GetList(std::static_pointer_cast<const CSettingList>(setting));
     if (!values.empty())
     {
-      if (filter.rule == NULL)
+      if (filter.rule == nullptr)
         filter.rule = AddRule(filter.field, filter.ruleOperator);
 
       filter.rule->m_parameter.clear();
@@ -328,7 +329,7 @@ void CGUIDialogMediaFilter::OnSettingChanged(const std::shared_ptr<const CSettin
     if (!strValueLower.empty() && !strValueUpper.empty())
     {
       // prepare the filter rule
-      if (filter.rule == NULL)
+      if (filter.rule == nullptr)
         filter.rule = AddRule(filter.field, filter.ruleOperator);
       filter.rule->m_parameter.clear();
 
@@ -342,10 +343,10 @@ void CGUIDialogMediaFilter::OnSettingChanged(const std::shared_ptr<const CSettin
     return;
 
   // we need to remove the existing rule for the title
-  if (remove && filter.rule != NULL)
+  if (remove && filter.rule != nullptr)
   {
     DeleteRule(filter.field);
-    filter.rule = NULL;
+    filter.rule = nullptr;
   }
 
   CGUIMessage msg(GUI_MSG_REFRESH_LIST, GetID(), 0);
@@ -356,29 +357,11 @@ void CGUIDialogMediaFilter::SetupView()
 {
   CGUIDialogSettingsManualBase::SetupView();
 
-  // set the heading label based on the media type
-  uint32_t localizedMediaId = 0;
-  if (m_mediaType == "movies")
-    localizedMediaId = 20342;
-  else if (m_mediaType == "tvshows")
-    localizedMediaId = 20343;
-  else if (m_mediaType == "episodes")
-    localizedMediaId = 20360;
-  else if (m_mediaType == "musicvideos")
-    localizedMediaId = 20389;
-  else if (m_mediaType == "artists")
-    localizedMediaId = 133;
-  else if (m_mediaType == "albums")
-    localizedMediaId = 132;
-  else if (m_mediaType == "songs")
-    localizedMediaId = 134;
-
-  // set the heading
+  auto& localizeStrings{CServiceBroker::GetResourcesComponent().GetLocalizeStrings()};
   SET_CONTROL_LABEL(
       CONTROL_HEADING,
-      StringUtils::Format(
-          CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(1275),
-          CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(localizedMediaId)));
+      StringUtils::Format(localizeStrings.Get(1275),
+                          localizeStrings.Get(MEDIA::LIBRARY_QUERY::LabelOf(m_queryType))));
 
   SET_CONTROL_LABEL(CONTROL_OKAY_BUTTON, 186);
   SET_CONTROL_LABEL(CONTROL_CLEAR_BUTTON, 192);
@@ -388,22 +371,20 @@ void CGUIDialogMediaFilter::InitializeSettings()
 {
   CGUIDialogSettingsManualBase::InitializeSettings();
 
-  if (m_filter == NULL)
+  if (m_filter == nullptr)
     return;
 
   Reset(true);
 
-  int handledRules = 0;
-
   const std::shared_ptr<CSettingCategory> category = AddCategory("filter", -1);
-  if (category == NULL)
+  if (category == nullptr)
   {
     CLog::Log(LOGERROR, "CGUIDialogMediaFilter: unable to setup filters");
     return;
   }
 
   const std::shared_ptr<CSettingGroup> group = AddGroup(category);
-  if (group == NULL)
+  if (group == nullptr)
   {
     CLog::Log(LOGERROR, "CGUIDialogMediaFilter: unable to setup filters");
     return;
@@ -411,28 +392,32 @@ void CGUIDialogMediaFilter::InitializeSettings()
 
   for (const Filter& f : filterList)
   {
-    if (f.mediaType != m_mediaType)
+    if (f.mediaType != m_source.itemType)
       continue;
 
     Filter filter = f;
+    if (filter.label == FIELD_LABEL)
+    {
+      filter.label = static_cast<uint32_t>(MEDIA::CLibraryQueryRule::GetFieldLabel(filter.field));
+    }
 
     // check the smartplaylist if it contains a matching rule
-    for (const auto& rule : m_filter->m_ruleCombination.GetRules())
+    for (const auto& rule : m_filter->GetRules())
     {
-      if (rule->m_field == static_cast<int>(filter.field))
+      if (rule->m_field == filter.field)
       {
-        filter.rule = static_cast<PLAYLIST::CSmartPlaylistRule*>(rule.get());
-        handledRules++;
+        filter.rule = rule.get();
         break;
       }
     }
 
     std::string settingId =
-        StringUtils::Format("filter.{}.{}", filter.mediaType, static_cast<int>(filter.field));
+        StringUtils::Format("filter.{}.{}", PluralNameOf(filter.mediaType),
+                            static_cast<int>(filter.field));
     if (filter.controlType == "edit")
     {
       CVariant data;
-      if (filter.rule != NULL && filter.rule->m_parameter.size() == 1)
+      if (filter.rule != nullptr && filter.rule->m_parameter.size() == 1)
         data = filter.rule->m_parameter.at(0);
 
       if (filter.settingType == SettingType::String)
@@ -445,7 +430,7 @@ void CGUIDialogMediaFilter::InitializeSettings()
     else if (filter.controlType == "toggle")
     {
       int value = CHECK_ALL;
-      if (filter.rule != NULL)
+      if (filter.rule != nullptr)
         value = filter.rule->m_operator == OPERATOR_TRUE ? CHECK_YES : CHECK_NO;
 
       TranslatableIntegerSettingOptions entries;
@@ -458,9 +443,10 @@ void CGUIDialogMediaFilter::InitializeSettings()
     else if (filter.controlType == "list")
     {
       std::vector<std::string> values;
-      if (filter.rule != NULL && !filter.rule->m_parameter.empty())
+      if (filter.rule != nullptr && !filter.rule->m_parameter.empty())
       {
-        values = StringUtils::Split(filter.rule->GetParameter(), DATABASEQUERY_RULE_VALUE_SEPARATOR);
+        values = StringUtils::Split(filter.rule->GetParameter(),
+                                    MEDIA::CLibraryQueryRule::VALUE_SEPARATOR);
         if (values.size() == 1 && values.at(0).empty())
           values.erase(values.begin());
       }
@@ -475,7 +461,7 @@ void CGUIDialogMediaFilter::InitializeSettings()
     else if (filter.controlType == "range")
     {
       CVariant valueLower, valueUpper;
-      if (filter.rule != NULL)
+      if (filter.rule != nullptr)
       {
         if (filter.rule->m_parameter.size() == 2)
         {
@@ -485,7 +471,7 @@ void CGUIDialogMediaFilter::InitializeSettings()
         else
         {
           DeleteRule(filter.field);
-          filter.rule = NULL;
+          filter.rule = nullptr;
         }
       }
 
@@ -531,20 +517,14 @@ void CGUIDialogMediaFilter::InitializeSettings()
     }
     else
     {
-      if (filter.rule != NULL)
-        handledRules--;
-
       CLog::Log(LOGWARNING,
                 "CGUIDialogMediaFilter: filter {} of media type {} with unknown control type '{}'",
                 static_cast<int>(filter.field), filter.mediaType, filter.controlType);
       continue;
     }
 
-    if (filter.setting == NULL)
+    if (filter.setting == nullptr)
     {
-      if (filter.rule != NULL)
-        handledRules--;
-
       CLog::Log(LOGWARNING,
                 "CGUIDialogMediaFilter: failed to create filter {} of media type {} with control "
                 "type '{}'",
@@ -554,33 +534,20 @@ void CGUIDialogMediaFilter::InitializeSettings()
 
     m_filters.insert(make_pair(settingId, filter));
   }
-
-  // make sure that no change in capacity size is needed when adding new rules
-  // which would copy around the rules and our pointers in the Filter struct
-  // wouldn't work anymore
-  m_filter->m_ruleCombination.Reserve(
-      m_filters.size() + (m_filter->m_ruleCombination.GetRulesAmount() - handledRules));
 }
 
 bool CGUIDialogMediaFilter::SetPath(const std::string &path)
 {
-  if (path.empty() || m_filter == NULL)
+  if (path.empty() || m_filter == nullptr)
   {
     CLog::Log(LOGWARNING, "CGUIDialogMediaFilter::SetPath({}): invalid path or filter", path);
     return false;
   }
 
-  delete m_dbUrl;
-  bool video = false;
-  if (path.starts_with("videodb://"))
+  const std::optional<MEDIA::MediaSection> library{MEDIA::LIBRARY_QUERY::LibraryOf(path)};
+  if (!library)
   {
-    m_dbUrl = new CVideoDbUrl();
-    video = true;
-  }
-  else if (path.starts_with("musicdb://"))
-    m_dbUrl = new CMusicDbUrl();
-  else
-  {
+    m_dbUrl.reset();
     CLog::Log(
         LOGWARNING,
         "CGUIDialogMediaFilter::SetPath({}): invalid path (neither videodb:// nor musicdb://)",
@@ -588,9 +555,8 @@ bool CGUIDialogMediaFilter::SetPath(const std::string &path)
     return false;
   }
 
-  if (!m_dbUrl->FromString(path) ||
-     (video && m_dbUrl->GetType() != "movies" && m_dbUrl->GetType() != "tvshows" && m_dbUrl->GetType() != "episodes" && m_dbUrl->GetType() != "musicvideos") ||
-     (!video && m_dbUrl->GetType() != "artists" && m_dbUrl->GetType() != "albums" && m_dbUrl->GetType() != "songs"))
+  m_dbUrl = MEDIA::LIBRARY_QUERY::UrlOf(*library);
+  if (!m_dbUrl->FromString(path))
   {
     CLog::Log(LOGWARNING, "CGUIDialogMediaFilter::SetPath({}): invalid media type", path);
     return false;
@@ -600,12 +566,20 @@ bool CGUIDialogMediaFilter::SetPath(const std::string &path)
   if (m_dbUrl->HasOption("filter"))
     m_dbUrl->RemoveOption("filter");
 
-  if (video)
-    m_mediaType = ((CVideoDbUrl*)m_dbUrl)->GetItemType();
-  else
-    m_mediaType = m_dbUrl->GetType();
+  const std::string content{MEDIA::LIBRARY_QUERY::ListedContentOf(*library, *m_dbUrl)};
+  const std::optional<MEDIA::LIBRARY_QUERY::TYPE> type{MEDIA::LIBRARY_QUERY::TypeFromName(content)};
+  const std::optional<MEDIA::TYPE> itemType{type ? MEDIA::LIBRARY_QUERY::ItemTypeIn(*type, *library)
+                                                 : std::nullopt};
+  if (!itemType)
+  {
+    CLog::Log(LOGWARNING, "CGUIDialogMediaFilter::SetPath({}): no filter for a list of {}", path,
+              content);
+    return false;
+  }
+  m_queryType = *type;
+  m_source = {*library, *itemType};
 
-  m_filter->SetType(m_mediaType);
+  m_filter->SetType(m_queryType);
   return true;
 }
 
@@ -622,7 +596,7 @@ void CGUIDialogMediaFilter::UpdateControls()
     std::string label =
         CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(itFilter.second.label);
     BaseSettingControlPtr control = GetSettingControl(itFilter.second.setting->GetId());
-    if (control == NULL)
+    if (control == nullptr)
       continue;
 
     if (size <= 0 ||
@@ -640,7 +614,7 @@ void CGUIDialogMediaFilter::UpdateControls()
 
 void CGUIDialogMediaFilter::TriggerFilter() const
 {
-  if (m_filter == NULL)
+  if (m_filter == nullptr)
     return;
 
   CGUIMessage message(GUI_MSG_NOTIFY_ALL, GetID(), 0, GUI_MSG_FILTER_ITEMS, 10); // 10 for advanced
@@ -650,10 +624,7 @@ void CGUIDialogMediaFilter::TriggerFilter() const
 void CGUIDialogMediaFilter::Reset(bool filtersOnly /* = false */)
 {
   if (!filtersOnly)
-  {
-    delete m_dbUrl;
-    m_dbUrl = NULL;
-  }
+    m_dbUrl.reset();
 
   m_filters.clear();
 }
@@ -663,69 +634,15 @@ int CGUIDialogMediaFilter::GetItems(const Filter &filter, std::vector<std::strin
   CFileItemList selectItems;
 
   // remove the rule for the field of the filter we want to retrieve items for
-  PLAYLIST::CSmartPlaylist tmpFilter = *m_filter;
+  MEDIA::CLibraryQuery tmpFilter = *m_filter;
 
-  auto it = std::ranges::find_if(tmpFilter.m_ruleCombination.GetRules(), [&filter](const auto& rule)
-                                 { return static_cast<int>(filter.field) == rule->m_field; });
-  if (it != tmpFilter.m_ruleCombination.GetRules().cend())
-    tmpFilter.m_ruleCombination.RemoveRule(*it);
+  auto it = std::ranges::find_if(tmpFilter.GetRules(), [&filter](const auto& rule)
+                                 { return filter.field == rule->m_field; });
+  if (it != tmpFilter.GetRules().cend())
+    tmpFilter.RemoveRule(*it);
 
-  if (m_mediaType == "movies" || m_mediaType == "tvshows" || m_mediaType == "episodes" || m_mediaType == "musicvideos")
-  {
-    CVideoDatabase videodb;
-    if (!videodb.Open())
-      return -1;
-
-    std::set<std::string, std::less<>> playlists;
-    CDatabase::Filter dbfilter;
-    dbfilter.where = tmpFilter.GetWhereClause(videodb, playlists);
-
-    VideoDbContentType type = VideoDbContentType::MOVIES;
-    if (m_mediaType == "tvshows")
-      type = VideoDbContentType::TVSHOWS;
-    else if (m_mediaType == "episodes")
-      type = VideoDbContentType::EPISODES;
-    else if (m_mediaType == "musicvideos")
-      type = VideoDbContentType::MUSICVIDEOS;
-
-    if (filter.field == Field::GENRE)
-      videodb.GetGenresNav(m_dbUrl->ToString(), selectItems, type, dbfilter, countOnly);
-    else if (filter.field == Field::ACTOR || filter.field == Field::ARTIST)
-      videodb.GetActorsNav(m_dbUrl->ToString(), selectItems, type, dbfilter, countOnly);
-    else if (filter.field == Field::DIRECTOR)
-      videodb.GetDirectorsNav(m_dbUrl->ToString(), selectItems, type, dbfilter, countOnly);
-    else if (filter.field == Field::STUDIO)
-      videodb.GetStudiosNav(m_dbUrl->ToString(), selectItems, type, dbfilter, countOnly);
-    else if (filter.field == Field::ALBUM)
-      videodb.GetMusicVideoAlbumsNav(m_dbUrl->ToString(), selectItems, -1, dbfilter, countOnly);
-    else if (filter.field == Field::TAG)
-      videodb.GetTagsNav(m_dbUrl->ToString(), selectItems, type, dbfilter, countOnly);
-  }
-  else if (m_mediaType == "artists" || m_mediaType == "albums" || m_mediaType == "songs")
-  {
-    CMusicDatabase musicdb;
-    if (!musicdb.Open())
-      return -1;
-
-    std::set<std::string, std::less<>> playlists;
-    CDatabase::Filter dbfilter;
-    dbfilter.where = tmpFilter.GetWhereClause(musicdb, playlists);
-
-    if (filter.field == Field::GENRE)
-      musicdb.GetGenresNav(m_dbUrl->ToString(), selectItems, dbfilter, countOnly);
-    else if (filter.field == Field::ARTIST || filter.field == Field::ALBUM_ARTIST)
-      musicdb.GetArtistsNav(m_dbUrl->ToString(), selectItems, SortDescription(),
-                            m_mediaType == "albums", -1, -1, -1, dbfilter, countOnly);
-    else if (filter.field == Field::ALBUM)
-      musicdb.GetAlbumsNav(m_dbUrl->ToString(), selectItems, SortDescription(), -1, -1, dbfilter,
-                           countOnly);
-    else if (filter.field == Field::ALBUM_TYPE)
-      musicdb.GetAlbumTypesNav(m_dbUrl->ToString(), selectItems, dbfilter, countOnly);
-    else if (filter.field == Field::MUSIC_LABEL)
-      musicdb.GetMusicLabelsNav(m_dbUrl->ToString(), selectItems, dbfilter, countOnly);
-    else if (filter.field == Field::SOURCE)
-      musicdb.GetSourcesNav(m_dbUrl->ToString(), selectItems, dbfilter, countOnly);
-  }
+  MEDIA::LIBRARY_QUERY::BrowseValues(m_source, MEDIA::CLibraryQueryRule::BrowseOf(filter.field),
+                                     m_dbUrl->ToString(), &tmpFilter, countOnly, selectItems);
 
   int size = selectItems.Size();
   if (size <= 0)
@@ -747,25 +664,24 @@ int CGUIDialogMediaFilter::GetItems(const Filter &filter, std::vector<std::strin
   return items.size();
 }
 
-PLAYLIST::CSmartPlaylistRule* CGUIDialogMediaFilter::AddRule(
+MEDIA::CLibraryQueryRule* CGUIDialogMediaFilter::AddRule(
     Field field, CDatabaseQueryRule::SearchOperator ruleOperator /* = OPERATOR_CONTAINS */)
 {
-  const auto rule{std::make_shared<PLAYLIST::CSmartPlaylistRule>()};
-  rule->m_field = static_cast<int>(field);
+  const auto rule{std::make_shared<MEDIA::CLibraryQueryRule>()};
+  rule->m_field = field;
   rule->m_operator = ruleOperator;
 
-  m_filter->m_ruleCombination.AddRule(rule);
-  return static_cast<PLAYLIST::CSmartPlaylistRule*>(
-      m_filter->m_ruleCombination.GetRules().back().get());
+  m_filter->AddRule(rule);
+  return m_filter->GetRules().back().get();
 }
 
 void CGUIDialogMediaFilter::DeleteRule(Field field)
 {
-  for (const auto& rule : m_filter->m_ruleCombination.GetRules())
+  for (const auto& rule : m_filter->GetRules())
   {
-    if (rule->m_field == static_cast<int>(field))
+    if (rule->m_field == field)
     {
-      m_filter->m_ruleCombination.RemoveRule(rule);
+      m_filter->RemoveRule(rule);
       break;
     }
   }
@@ -792,179 +708,42 @@ void CGUIDialogMediaFilter::GetStringListOptions(const SettingConstPtr& setting,
 
 void CGUIDialogMediaFilter::GetRange(const Filter &filter, int &min, int &interval, int &max)
 {
-  if (filter.field == Field::USER_RATING &&
-      (m_mediaType == "movies" || m_mediaType == "tvshows" || m_mediaType == "episodes" ||
-       m_mediaType == "musicvideos" || m_mediaType == "albums" || m_mediaType == "songs"))
+  min = 0;
+  interval = 1;
+  max = 0;
+
+  switch (filter.field)
   {
-    min = 0;
-    interval = 1;
-    max = 10;
-  }
-  else if (filter.field == Field::YEAR)
-  {
-    min = 0;
-    interval = 1;
-    max = 0;
+    case Field::USER_RATING:
+      max = 10;
+      return;
 
-    if (m_mediaType == "movies" || m_mediaType == "tvshows" || m_mediaType == "musicvideos")
-    {
-      std::string table;
-      std::string year;
-      if (m_mediaType == "movies")
-      {
-        table = "movie_view";
-        year = DatabaseUtils::GetField(Field::YEAR, MediaTypeMovie, DatabaseQueryPart::WHERE);
-      }
-      else if (m_mediaType == "tvshows")
-      {
-        table = "tvshow_view";
-        year = StringUtils::Format(
-            "strftime(\"%%Y\", {})",
-            DatabaseUtils::GetField(Field::YEAR, MediaTypeTvShow, DatabaseQueryPart::WHERE));
-      }
-      else if (m_mediaType == "musicvideos")
-      {
-        table = "musicvideo_view";
-        year = DatabaseUtils::GetField(Field::YEAR, MediaTypeMusicVideo, DatabaseQueryPart::WHERE);
-      }
-
-      CDatabase::Filter min_max_filter;
-      min_max_filter.where = year + " > 0";
-      GetMinMax(table, year, min, max, min_max_filter);
-    }
-    else if (m_mediaType == "albums" || m_mediaType == "songs")
-    {
-      std::string table;
-      if (m_mediaType == "albums")
-        table = "albumview";
-      else if (m_mediaType == "songs")
-        table = "songview";
-      else
-        return;
-
-      CDatabase::Filter filter;
-      filter.where = DatabaseUtils::GetField(Field::YEAR, CMediaTypes::FromString(m_mediaType),
-                                             DatabaseQueryPart::WHERE) +
-                     " > 0";
-      GetMinMax(table,
-                DatabaseUtils::GetField(Field::YEAR, CMediaTypes::FromString(m_mediaType),
-                                        DatabaseQueryPart::SELECT),
-                min, max, filter);
-    }
-  }
-  else if (filter.field == Field::AIR_DATE)
-  {
-    min = 0;
-    interval = 1;
-    max = 0;
-
-    if (m_mediaType == "episodes")
-    {
-      const std::string name = DatabaseUtils::GetField(
-          Field::AIR_DATE, CMediaTypes::FromString(m_mediaType), DatabaseQueryPart::SELECT);
-      const std::string field = StringUtils::Format("CAST(strftime(\"%%s\", {}) AS INTEGER)", name);
-
-      GetMinMax("episode_view", field, min, max);
+    case Field::AIR_DATE:
       interval = 60 * 60 * 24 * 7; // 1 week
-    }
-  }
-  else if (filter.field == Field::TIME)
-  {
-    min = 0;
-    interval = 10;
-    max = 0;
+      break;
 
-    if (m_mediaType == "songs")
-      GetMinMax("songview", "iDuration", min, max);
-  }
-  else if (filter.field == Field::PLAYCOUNT)
-  {
-    min = 0;
-    interval = 1;
-    max = 0;
+    case Field::TIME:
+      interval = 10;
+      break;
 
-    if (m_mediaType == "songs")
-      GetMinMax("songview", "iTimesPlayed", min, max);
+    default:
+      break;
+  }
+
+  if (const std::optional<std::pair<int, int>> range{
+          MEDIA::LIBRARY_QUERY::RangeOf(m_source, filter.field, m_dbUrl->ToString())})
+  {
+    min = range->first;
+    max = range->second;
   }
 }
 
 void CGUIDialogMediaFilter::GetRange(const Filter &filter, float &min, float &interval, float &max)
 {
-  if (filter.field == Field::RATING &&
-      (m_mediaType == "movies" || m_mediaType == "tvshows" || m_mediaType == "episodes" ||
-       m_mediaType == "musicvideos" || m_mediaType == "albums" || m_mediaType == "songs"))
+  if (filter.field == Field::RATING)
   {
     min = 0.0f;
     interval = 0.1f;
     max = 10.0f;
   }
-}
-
-bool CGUIDialogMediaFilter::GetMinMax(const std::string &table, const std::string &field, int &min, int &max, const CDatabase::Filter &filter /* = CDatabase::Filter() */)
-{
-  if (table.empty() || field.empty())
-    return false;
-
-  CDatabase *db = NULL;
-  CDbUrl *dbUrl = NULL;
-  if (m_mediaType == "movies" || m_mediaType == "tvshows" || m_mediaType == "episodes" || m_mediaType == "musicvideos")
-  {
-    CVideoDatabase *videodb = new CVideoDatabase();
-    if (!videodb->Open())
-    {
-      delete videodb;
-      return false;
-    }
-
-    db = videodb;
-    dbUrl = new CVideoDbUrl();
-  }
-  else if (m_mediaType == "artists" || m_mediaType == "albums" || m_mediaType == "songs")
-  {
-    CMusicDatabase *musicdb = new CMusicDatabase();
-    if (!musicdb->Open())
-    {
-      delete musicdb;
-      return false;
-    }
-
-    db = musicdb;
-    dbUrl = new CMusicDbUrl();
-  }
-
-  if (db == NULL || !db->IsOpen() || dbUrl == NULL)
-  {
-    delete db;
-    delete dbUrl;
-    return false;
-  }
-
-  CDatabase::Filter extFilter = filter;
-  std::string strSQLExtra;
-  if (!db->BuildSQL(m_dbUrl->ToString(), strSQLExtra, extFilter, strSQLExtra, *dbUrl))
-  {
-    delete db;
-    delete dbUrl;
-    return false;
-  }
-
-  const std::string prepField = db->PrepareSQL(field);
-  const std::string strSQL = "SELECT %s FROM %s ";
-
-  min = static_cast<int>(strtol(
-      db->GetSingleValue(db->PrepareSQL(strSQL, ("MIN(" + prepField + ")").c_str(), table.c_str()) +
-                         strSQLExtra)
-          .c_str(),
-      NULL, 0));
-  max = static_cast<int>(strtol(
-      db->GetSingleValue(db->PrepareSQL(strSQL, ("MAX(" + prepField + ")").c_str(), table.c_str()) +
-                         strSQLExtra)
-          .c_str(),
-      NULL, 0));
-
-  db->Close();
-  delete db;
-  delete dbUrl;
-
-  return true;
 }

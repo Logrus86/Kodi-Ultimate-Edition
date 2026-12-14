@@ -7,7 +7,6 @@
  */
 
 #include "GUIInfoManager.h"
-#include "LangInfo.h"
 #include "ServiceBroker.h"
 #include "guilib/GUIAction.h"
 #include "guilib/GUIColorManager.h"
@@ -16,10 +15,12 @@
 #include "guilib/GUILabelControl.h"
 #include "guilib/GUITexture.h"
 #include "guilib/guiinfo/GUIInfoLabel.h"
+#include "language/LanguageLoader.h"
 #include "resources/LocalizeStrings.h"
 #include "resources/ResourcesComponent.h"
 #include "utils/SystemInfo.h"
 #include "utils/XBMCTinyXML.h"
+#include "utils/XBMCTinyXML2.h"
 
 #include <limits>
 #include <string>
@@ -114,7 +115,7 @@ class CGUITestColorManager : public CGUIColorManager
 public:
   CGUITestColorManager()
   {
-    CXBMCTinyXML xmlDoc;
+    CXBMCTinyXML2 xmlDoc;
     xmlDoc.Parse(R"(<colors>
                       <color name="white">ffffffff</color>
                       <color name="black">00000000</color>
@@ -803,7 +804,7 @@ TEST_P(TestGetInfoLabel, GetInfoLabel)
 {
   CGUITestComponent comp;
   ASSERT_TRUE(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Load(
-      g_langInfo.GetLanguagePath(), "resource.language.en_gb"));
+      KODI::LANGUAGE::CLanguageLoader::GetLanguagePath(), "resource.language.en_gb"));
   CXBMCTinyXML doc;
   doc.Parse(GetParam().def);
   KODI::GUILIB::GUIINFO::CGUIInfoLabel infoLabel;
@@ -821,7 +822,7 @@ TEST_P(TestGetInfoLabels, GetInfoLabels)
 {
   CGUITestComponent comp;
   ASSERT_TRUE(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Load(
-      g_langInfo.GetLanguagePath(), "resource.language.en_gb"));
+      KODI::LANGUAGE::CLanguageLoader::GetLanguagePath(), "resource.language.en_gb"));
   CXBMCTinyXML doc;
   doc.Parse(GetParam().def);
   std::vector<KODI::GUILIB::GUIINFO::CGUIInfoLabel> infoLabel;
@@ -903,7 +904,7 @@ INSTANTIATE_TEST_SUITE_P(TestGUIControlFactory, TestGetScroller, testing::Values
 TEST_P(TestGetString, GetString)
 {
   ASSERT_TRUE(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Load(
-      g_langInfo.GetLanguagePath(), "resource.language.en_gb"));
+      KODI::LANGUAGE::CLanguageLoader::GetLanguagePath(), "resource.language.en_gb"));
   CXBMCTinyXML doc;
   doc.Parse(GetParam().def);
   std::string value;
@@ -927,9 +928,53 @@ TEST_P(TestGetTexture, GetTexture)
   EXPECT_EQ(info.m_infill, GetParam().info.m_infill);
   EXPECT_EQ(info.orientation, GetParam().info.orientation);
   EXPECT_EQ(info.useLarge, GetParam().info.useLarge);
+  EXPECT_FALSE(info.m_mipmap);
+  EXPECT_FALSE(info.m_subpixel);
 }
 
 INSTANTIATE_TEST_SUITE_P(TestGUIControlFactory, TestGetTexture, testing::ValuesIn(TextureTests));
+
+TEST(TestGUIControlFactory, GetTextureMipmap)
+{
+  CGUITestComponent comp;
+  CXBMCTinyXML doc;
+  doc.Parse(R"(<root><test mipmap="true">foo.png</test></root>)"s);
+  CTextureInfo info;
+  EXPECT_TRUE(CGFTestable::GetTexture(doc.RootElement(), "test", info));
+  EXPECT_TRUE(info.m_mipmap);
+}
+
+TEST(TestGUIControlFactory, GetTextureMipmapFalse)
+{
+  CGUITestComponent comp;
+  CXBMCTinyXML doc;
+  doc.Parse(R"(<root><test mipmap="false">foo.png</test></root>)"s);
+  CTextureInfo info;
+  info.m_mipmap = true;
+  EXPECT_TRUE(CGFTestable::GetTexture(doc.RootElement(), "test", info));
+  EXPECT_FALSE(info.m_mipmap);
+}
+
+TEST(TestGUIControlFactory, GetTextureSubpixel)
+{
+  CGUITestComponent comp;
+  CXBMCTinyXML doc;
+  doc.Parse(R"(<root><test subpixel="true">foo.png</test></root>)"s);
+  CTextureInfo info;
+  EXPECT_TRUE(CGFTestable::GetTexture(doc.RootElement(), "test", info));
+  EXPECT_TRUE(info.m_subpixel);
+}
+
+TEST(TestGUIControlFactory, GetTextureSubpixelFalse)
+{
+  CGUITestComponent comp;
+  CXBMCTinyXML doc;
+  doc.Parse(R"(<root><test subpixel="false">foo.png</test></root>)"s);
+  CTextureInfo info;
+  info.m_subpixel = true;
+  EXPECT_TRUE(CGFTestable::GetTexture(doc.RootElement(), "test", info));
+  EXPECT_FALSE(info.m_subpixel);
+}
 
 TEST_P(TestGetType, GetType)
 {

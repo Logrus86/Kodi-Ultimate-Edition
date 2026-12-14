@@ -14,7 +14,6 @@
 #include "DatabaseManager.h"
 #include "FileItem.h"
 #include "GUIInfoManager.h"
-#include "LangInfo.h"
 #include "LanguageHook.h"
 #include "ServiceBroker.h"
 #include "Util.h"
@@ -27,9 +26,13 @@
 #include "guilib/GUIWindowManager.h"
 #include "guilib/TextureManager.h"
 #include "input/WindowTranslator.h"
+#include "language/LangInfo.h"
+#include "language/Language.h"
+#include "language/LanguageTag.h"
 #include "messaging/ApplicationMessenger.h"
 #include "network/Network.h"
 #include "network/NetworkServices.h"
+#include "peripherals/Peripherals.h"
 #include "playlists/PlayListTypes.h"
 #include "resources/LocalizeStrings.h"
 #include "resources/ResourcesComponent.h"
@@ -42,7 +45,6 @@
 #include "utils/ExecString.h"
 #include "utils/FileExtensionProvider.h"
 #include "utils/FileUtils.h"
-#include "utils/LangCodeExpander.h"
 #include "utils/MemUtils.h"
 #include "utils/StringUtils.h"
 #include "utils/SystemInfo.h"
@@ -61,25 +63,6 @@ namespace XBMCAddon
     /*****************************************************************
      * start of xbmc methods
      *****************************************************************/
-
-    /*! @brief Extract base language name from compound language strings.
-     *  Removes region or script identifier suffix in parentheses.
-     *  Examples: "English(US)" -> "English", "Chinese(Hant)" -> "Chinese"
-     *  @param lang Language string that may contain region (2-char, e.g. US) or
-     *              script identifier (e.g. Hant, Cyrl, Arab) in parentheses
-     *  @return Base language name without region or script suffix
-     */
-    static std::string GetBaseLanguageName(const std::string& lang)
-    {
-      size_t openParen = lang.find('(');
-      if (openParen != std::string::npos)
-      {
-        std::string baseLang = lang.substr(0, openParen);
-        StringUtils::TrimRight(baseLang);
-        return baseLang;
-      }
-      return lang;
-    }
 
     void log(const char* msg, int level)
     {
@@ -154,12 +137,10 @@ namespace XBMCAddon
       if (! jsonrpccommand)
         return ret;
 
-      //    String method = jsonrpccommand;
-
       CAddOnTransport transport;
       CAddOnTransport::CAddOnClient client;
 
-      return JSONRPC::CJSONRPC::MethodCall(/*method*/ jsonrpccommand, &transport, &client);
+      return JSONRPC::CJSONRPC::MethodCall(jsonrpccommand, &transport, &client);
     }
 
     void sleep(long timemillis)
@@ -206,53 +187,22 @@ namespace XBMCAddon
       return CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(CSettings::SETTING_LOOKANDFEEL_SKIN);
     }
 
-    String getLanguage(int format /* = CLangCodeExpander::ENGLISH_NAME */, bool region /*= false*/)
+    String getLanguage(int format /* = KODI::LANGUAGE::CLanguageTag::ENGLISH_NAME */,
+                       bool region /*= false*/)
     {
       XBMC_TRACE;
-      std::string lang = g_langInfo.GetEnglishLanguageName();
-
       switch (format)
       {
-      case CLangCodeExpander::ENGLISH_NAME:
-        {
-          if (region)
-          {
-            std::string region = "-" + g_langInfo.GetCurrentRegion();
-            return (lang += region);
-          }
-          return lang;
-        }
-      case CLangCodeExpander::ISO_639_1:
-        {
-          std::string langCode;
-          g_LangCodeExpander.ConvertToISO6391(GetBaseLanguageName(lang), langCode);
-          if (region)
-          {
-            std::string region = g_langInfo.GetRegionLocale();
-            std::string region2Code;
-            g_LangCodeExpander.ConvertToISO6391(region, region2Code);
-            region2Code = "-" + region2Code;
-            return (langCode += region2Code);
-          }
-          return langCode;
-        }
-      case CLangCodeExpander::ISO_639_2:
-        {
-          std::string langCode;
-          g_LangCodeExpander.ConvertToISO6392B(GetBaseLanguageName(lang), langCode);
-          if (region)
-          {
-            std::string region = g_langInfo.GetRegionLocale();
-            std::string region3Code;
-            g_LangCodeExpander.ConvertToISO6392B(region, region3Code);
-            region3Code = "-" + region3Code;
-            return (langCode += region3Code);
-          }
-
-          return langCode;
-        }
-      default:
-        return "";
+        case KODI::LANGUAGE::CLanguageTag::ENGLISH_NAME:
+        case KODI::LANGUAGE::CLanguageTag::ISO_NAME:
+        case KODI::LANGUAGE::CLanguageTag::ISO_639_1:
+        case KODI::LANGUAGE::CLanguageTag::ISO_639_2:
+          return KODI::LANGUAGE::DescribeLanguage(
+              static_cast<KODI::LANGUAGE::CLanguageTag::Notation>(format),
+              KODI::LANGUAGE::CLanguage::GetInstance(),
+              CServiceBroker::GetResourcesComponent().GetLangInfo(), region);
+        default:
+          return "";
       }
     }
 
@@ -282,42 +232,10 @@ namespace XBMCAddon
       return static_cast<long>(stat.availPhys  / ( 1024 * 1024 ));
     }
 
-    // getCpuTemp() method
-    // ## Doesn't work right, use getInfoLabel('System.CPUTemperature') instead.
-    /*PyDoc_STRVAR(getCpuTemp__doc__,
-      "getCpuTemp() -- Returns the current cpu temperature as an integer."
-      ""
-      "example:"
-      "  - cputemp = xbmc.getCpuTemp()");
-
-      PyObject* XBMC_GetCpuTemp(PyObject *self, PyObject *args)
-      {
-      unsigned short cputemp;
-      unsigned short cpudec;
-
-      _outp(0xc004, (0x4c<<1)|0x01);
-      _outp(0xc008, 0x01);
-      _outpw(0xc000, _inpw(0xc000));
-      _outp(0xc002, (0) ? 0x0b : 0x0a);
-      while ((_inp(0xc000) & 8));
-      cputemp = _inpw(0xc006);
-
-      _outp(0xc004, (0x4c<<1)|0x01);
-      _outp(0xc008, 0x10);
-      _outpw(0xc000, _inpw(0xc000));
-      _outp(0xc002, (0) ? 0x0b : 0x0a);
-      while ((_inp(0xc000) & 8));
-      cpudec = _inpw(0xc006);
-
-      if (cpudec<10) cpudec = cpudec * 100;
-      if (cpudec<100) cpudec = cpudec *10;
-
-      return PyInt_FromLong((long)(cputemp + cpudec / 1000.0f));
-      }*/
-
     String getInfoLabel(const char* cLine)
     {
       XBMC_TRACE;
+      DelayedCallGuard dg;
       if (!cLine)
       {
         String ret;
@@ -337,6 +255,7 @@ namespace XBMCAddon
     String getInfoImage(const char * infotag)
     {
       XBMC_TRACE;
+      DelayedCallGuard dg;
       if (!infotag)
         {
           String ret;
@@ -417,6 +336,21 @@ namespace XBMCAddon
       return appPower->GlobalIdleTime();
     }
 
+    int getDevicePowerStatus(const String& adapterName /* = emptyString */)
+    {
+      XBMC_TRACE;
+      // libCEC may block briefly on a CEC bus request when its cache is stale,
+      // so release the GIL for the duration of the call.
+      DelayedCallGuard dg;
+      return static_cast<int>(CServiceBroker::GetPeripherals().GetDevicePowerStatus(adapterName));
+    }
+
+    std::vector<String> getCecAdapterNames()
+    {
+      XBMC_TRACE;
+      return CServiceBroker::GetPeripherals().GetCecAdapterNames();
+    }
+
     String getCacheThumbName(const String& path)
     {
       XBMC_TRACE;
@@ -439,44 +373,45 @@ namespace XBMCAddon
 
     String getRegion(const char* id)
     {
+      const auto& langInfo{CServiceBroker::GetResourcesComponent().GetLangInfo()};
       XBMC_TRACE;
       std::string result;
       CDateTime now = CDateTime::GetCurrentDateTime();
 
       if (StringUtils::CompareNoCase(id, "datelong") == 0)
       {
-        result = now.GetAsLocalizedDate(g_langInfo.GetDateFormat(true),
+        result = now.GetAsLocalizedDate(langInfo.GetDateFormat(true),
                                         CDateTime::ReturnFormat::CHOICE_YES);
       }
       else if (StringUtils::CompareNoCase(id, "dateshort") == 0)
       {
-        result = now.GetAsLocalizedDate(g_langInfo.GetDateFormat(false),
+        result = now.GetAsLocalizedDate(langInfo.GetDateFormat(false),
                                         CDateTime::ReturnFormat::CHOICE_YES);
       }
       else if (StringUtils::CompareNoCase(id, "tempunit") == 0)
       {
-        result = g_langInfo.GetTemperatureUnitString();
+        result = langInfo.GetTemperatureUnitString();
       }
-      //TODO - There is a (low) risk that these 'raw' formats could be changed on Windows if they contain a '%-' sequence.
+      //! @todo There is a (low) risk that these 'raw' formats could be changed on Windows if they contain a '%-' sequence.
       else if (StringUtils::CompareNoCase(id, "datelongraw") == 0)
       {
-        result = g_langInfo.GetDateFormat(true);
+        result = langInfo.GetDateFormat(true);
       }
       else if (StringUtils::CompareNoCase(id, "dateshortraw") == 0)
       {
-        result = g_langInfo.GetDateFormat(false);
+        result = langInfo.GetDateFormat(false);
       }
       else if (StringUtils::CompareNoCase(id, "timeraw") == 0)
       {
-        result = g_langInfo.GetTimeFormat();
+        result = langInfo.GetTimeFormat();
       }
       else if (StringUtils::CompareNoCase(id, "speedunit") == 0)
       {
-        result = g_langInfo.GetSpeedUnitString();
+        result = langInfo.GetSpeedUnitString();
       }
       else if (StringUtils::CompareNoCase(id, "time") == 0)
       {
-        result = g_langInfo.GetTimeFormat();
+        result = langInfo.GetTimeFormat();
         if (StringUtils::StartsWith(result, "HH"))
         {
           StringUtils::Replace(result, "HH", "%H");
@@ -495,8 +430,9 @@ namespace XBMCAddon
       }
       else if (StringUtils::CompareNoCase(id, "meridiem") == 0)
       {
-        result = StringUtils::Format("{}/{}", g_langInfo.GetMeridiemSymbol(MeridiemSymbol::AM),
-                                     g_langInfo.GetMeridiemSymbol(MeridiemSymbol::PM));
+        result = StringUtils::Format(
+            "{}/{}", langInfo.GetMeridiemSymbol(KODI::LANGUAGE::MeridiemSymbol::AM),
+            langInfo.GetMeridiemSymbol(KODI::LANGUAGE::MeridiemSymbol::PM));
       }
 #ifdef TARGET_WINDOWS
       StringUtils::Replace(result, "%-", "%#"); //Convert to Windows format if required.
@@ -516,9 +452,7 @@ namespace XBMCAddon
       else if (StringUtils::CompareNoCase(mediaType, "picture") == 0)
         result = CServiceBroker::GetFileExtensionProvider().GetPictureExtensions();
 
-      //! @todo implement
-      //    else
-      //      return an error
+      //! @todo return an error for an unknown media type
 
       return result;
     }
@@ -554,30 +488,20 @@ namespace XBMCAddon
 
     String convertLanguage(const char* language, int format)
     {
-      std::string convertedLanguage;
+      const auto tag = KODI::LANGUAGE::CLanguageTag::TryParse(language);
+      if (!tag.has_value())
+        return "";
+
       switch (format)
       {
-      case CLangCodeExpander::ENGLISH_NAME:
-        {
-          g_LangCodeExpander.Lookup(language, convertedLanguage);
-          // maybe it's a check whether the language exists or not
-          if (convertedLanguage.empty())
-          {
-            g_LangCodeExpander.ConvertToISO6392B(language, convertedLanguage);
-            g_LangCodeExpander.Lookup(convertedLanguage, convertedLanguage);
-          }
-          break;
-        }
-      case CLangCodeExpander::ISO_639_1:
-        g_LangCodeExpander.ConvertToISO6391(language, convertedLanguage);
-        break;
-      case CLangCodeExpander::ISO_639_2:
-        g_LangCodeExpander.ConvertToISO6392B(language, convertedLanguage);
-        break;
-      default:
-        return "";
+        case KODI::LANGUAGE::CLanguageTag::ENGLISH_NAME:
+        case KODI::LANGUAGE::CLanguageTag::ISO_NAME:
+        case KODI::LANGUAGE::CLanguageTag::ISO_639_1:
+        case KODI::LANGUAGE::CLanguageTag::ISO_639_2:
+          return tag->In(static_cast<KODI::LANGUAGE::CLanguageTag::Notation>(format));
+        default:
+          return "";
       }
-      return convertedLanguage;
     }
 
     String getUserAgent()
@@ -646,9 +570,48 @@ namespace XBMCAddon
     int getLOGNONE() { return LOGNONE; }
 
     // language string formats
-    int getISO_639_1() { return CLangCodeExpander::ISO_639_1; }
-    int getISO_639_2(){ return CLangCodeExpander::ISO_639_2; }
-    int getENGLISH_NAME() { return CLangCodeExpander::ENGLISH_NAME; }
+    int getISO_639_1()
+    {
+      return KODI::LANGUAGE::CLanguageTag::ISO_639_1;
+    }
+    int getISO_639_2()
+    {
+      return KODI::LANGUAGE::CLanguageTag::ISO_639_2;
+    }
+    int getENGLISH_NAME()
+    {
+      return KODI::LANGUAGE::CLanguageTag::ENGLISH_NAME;
+    }
+    int getISO_NAME()
+    {
+      return KODI::LANGUAGE::CLanguageTag::ISO_NAME;
+    }
+
+    // Device power status (HDMI-CEC)
+    int getDEVICE_POWER_NO_ADAPTER()
+    {
+      return static_cast<int>(PERIPHERALS::CecPowerStatus::NO_ADAPTER);
+    }
+    int getDEVICE_POWER_ON()
+    {
+      return static_cast<int>(PERIPHERALS::CecPowerStatus::ON);
+    }
+    int getDEVICE_POWER_STANDBY()
+    {
+      return static_cast<int>(PERIPHERALS::CecPowerStatus::STANDBY);
+    }
+    int getDEVICE_POWER_TRANSITION_TO_ON()
+    {
+      return static_cast<int>(PERIPHERALS::CecPowerStatus::TRANSITION_TO_ON);
+    }
+    int getDEVICE_POWER_TRANSITION_TO_STANDBY()
+    {
+      return static_cast<int>(PERIPHERALS::CecPowerStatus::TRANSITION_TO_STANDBY);
+    }
+    int getDEVICE_POWER_UNKNOWN()
+    {
+      return static_cast<int>(PERIPHERALS::CecPowerStatus::UNKNOWN);
+    }
 
     const int lLOGDEBUG = LOGDEBUG;
   }

@@ -14,7 +14,6 @@ NATIVE= \
   gas-preprocessor \
   gettext \
   giflib \
-  heimdal \
   libjpeg-turbo \
   liblzo2 \
   libpng \
@@ -25,7 +24,6 @@ NATIVE= \
   ninja \
   openssl \
   pcre2 \
-  perlmodule-parseyapp \
   pythonmodule-pybind11 \
   pythonmodule-setuptools \
   pkg-config \
@@ -33,6 +31,11 @@ NATIVE= \
   swig \
   TexturePacker \
   zlib
+
+# only needed by samba
+ifneq ($(OS),wasm)
+  NATIVE += heimdal perlmodule-parseyapp
+endif
 
 ifneq ($(NATIVE_OS),osx)
   NATIVE += libffi
@@ -47,8 +50,11 @@ ifeq ($(OS),linux)
   NATIVE += expat wayland-scanner pugixml waylandpp-scanner
   EXPAT = expat
 
+  # mesa is not built for webOS
   ifeq ($(RENDER_SYSTEM),gles)
-    NATIVE += MarkupSafe Mako
+    ifneq ($(TARGET_PLATFORM),webos)
+      NATIVE += MarkupSafe Mako
+    endif
   endif
 
   ifeq ($(TARGET_PLATFORM),webos)
@@ -79,6 +85,7 @@ automake: autoconf
 bison: gettext
 cargo-c: pkg-config openssl rustup
 dpkg: automake gettext libtool pkg-config tar
+expat: automake
 heimdal: libtool
 JsonSchemaBuilder: cmake
 libjpeg-turbo: cmake nasm
@@ -95,7 +102,7 @@ python3: $(EXPAT) $(LIBFFI) pkg-config zlib openssl autoconf-archive
 pythonmodule-pybind11: pythonmodule-setuptools python3
 pythonmodule-setuptools: python3
 swig: bison cmake pcre2
-tar: xz automake
+tar: xz automake gettext
 TexturePacker: cmake libpng liblzo2 giflib libjpeg-turbo
 wayland-scanner: expat ninja pkg-config
 waylandpp-scanner: cmake pugixml

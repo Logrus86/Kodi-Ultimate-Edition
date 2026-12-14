@@ -52,12 +52,8 @@ public class Main extends NativeActivity implements Choreographer.FrameCallback
   private ArrayList<DelayedIntent> mDelayedIntents = new ArrayList<>();
   private boolean mPaused = true;
   private static boolean mActivityRunning = false;
-
-  // Launchers that support the Recommended Content API
-  private final Set<String> mRecommendedLaunchers = new HashSet<String>() {{
-    add("com.google.android.tvlauncher"); // Android TV Stock
-    add("com.spocky.projengmenu"); // Projectivy Launcher
-  }};
+  // Never reset: once the activity goes away, the native side exits the process.
+  private static boolean mShuttingDown = false;
 
   native void _onNewIntent(Intent intent);
 
@@ -126,16 +122,22 @@ public class Main extends NativeActivity implements Choreographer.FrameCallback
     getApplicationContext().getContentResolver().registerContentObserver(android.provider.Settings.System.CONTENT_URI, true, mSettingsContentObserver);
 
     // Delayed Intent
+    // savedInstanceState is non-null when the Activity is being recreated
+    // rather than started with a new intent, so we treat the old intent as
+    // expired and don't replay it.
     if (getIntent().getData() != null)
     {
-      mDelayedIntents.add(new DelayedIntent(new Intent(getIntent()), 5000));
+      if (savedInstanceState == null)
+      {
+        mDelayedIntents.add(new DelayedIntent(new Intent(getIntent()), 5000));
+      }
       getIntent().setData(null);
     }
 
     if (getPackageManager().hasSystemFeature(FEATURE_LEANBACK))
     {
       if (Build.VERSION.SDK_INT >= VERSION_CODES.O
-          && mRecommendedLaunchers.contains(getLauncherName()))
+          && hasRecommendedLauncher())
       {
         TvUtil.scheduleSyncingChannel(this);
       }
@@ -279,7 +281,7 @@ public class Main extends NativeActivity implements Choreographer.FrameCallback
 
     if (getPackageManager().hasSystemFeature(FEATURE_LEANBACK)
         && Build.VERSION.SDK_INT >= VERSION_CODES.O
-        && mRecommendedLaunchers.contains(getLauncherName())) {
+        && hasRecommendedLauncher()) {
       TvUtil.scheduleSyncingChannel(this);
     }
 
@@ -295,8 +297,17 @@ public class Main extends NativeActivity implements Choreographer.FrameCallback
   }
 
   @Override
+  public void finish()
+  {
+    beginShutdown();
+    super.finish();
+  }
+
+  @Override
   public void onDestroy()
   {
+    beginShutdown();
+
     TvUtil.cancelAllScheduledJobs(this);
 
     // unregister the InputDeviceListener implementation
@@ -310,6 +321,19 @@ public class Main extends NativeActivity implements Choreographer.FrameCallback
 
   public static boolean isActivityRunning() {
     return mActivityRunning;
+  }
+
+  public static boolean isShuttingDown() {
+    return mShuttingDown;
+  }
+
+  private void beginShutdown()
+  {
+    if (mShuttingDown)
+      return;
+
+    mShuttingDown = true;
+    RestartActivity.watchForRelaunch(getApplicationContext());
   }
 
   @Override
@@ -353,5 +377,26 @@ public class Main extends NativeActivity implements Choreographer.FrameCallback
       name = res.activityInfo.packageName;
     }
     return name;
+  }
+
+  /**
+   * Whether a launcher that supports the Recommended Content API is installed. It need not be the
+   * one the home intent resolves to: a system launcher can outrank the launcher in use.
+   */
+  private boolean hasRecommendedLauncher() {
+    // Launchers that support the Recommended Content API
+    final Set<String> recommendedLaunchers = new HashSet<String>() {{
+      add("com.google.android.tvlauncher"); // Android TV Stock
+      add("com.spocky.projengmenu"); // Projectivy Launcher
+    }};
+
+    final Intent intent = new Intent(Intent.ACTION_MAIN);
+    intent.addCategory(Intent.CATEGORY_HOME);
+    for (final ResolveInfo res : getPackageManager().queryIntentActivities(intent, 0)) {
+      if (recommendedLaunchers.contains(res.activityInfo.packageName)) {
+        return true;
+      }
+    }
+    return false;
   }
 }

@@ -134,7 +134,36 @@ extern "C"
 
     /// @brief set the state for joystick rumble motor
     PERIPHERAL_EVENT_TYPE_SET_MOTOR,
+
+    /// @brief state changed for a joystick motion sensor axis
+    ///
+    /// The driver index is a @ref JOYSTICK_MOTION_AXIS and the axis state
+    /// holds its value.
+    PERIPHERAL_EVENT_TYPE_DRIVER_MOTION,
   } PERIPHERAL_EVENT_TYPE;
+  ///@}
+  //----------------------------------------------------------------------------
+
+  //============================================================================
+  /// @brief **Motion sensor axes**\n
+  /// The axes of a joystick's accelerometer and gyroscope.
+  ///
+  /// They follow SDL's sensor coordinate system. For a controller held in
+  /// front of you, X points right, Y points up and Z points towards you.
+  /// The accelerometer is in m/s² and includes gravity. The gyroscope is in
+  /// rad/s, positive for counter-clockwise rotation when seen from the
+  /// positive end of the axis.
+  ///@{
+  typedef enum JOYSTICK_MOTION_AXIS
+  {
+    JOYSTICK_MOTION_ACCELEROMETER_X = 0,
+    JOYSTICK_MOTION_ACCELEROMETER_Y = 1,
+    JOYSTICK_MOTION_ACCELEROMETER_Z = 2,
+    JOYSTICK_MOTION_GYROSCOPE_X = 3,
+    JOYSTICK_MOTION_GYROSCOPE_Y = 4,
+    JOYSTICK_MOTION_GYROSCOPE_Z = 5,
+    JOYSTICK_MOTION_AXIS_COUNT = 6,
+  } JOYSTICK_MOTION_AXIS;
   ///@}
   //----------------------------------------------------------------------------
 
@@ -249,6 +278,48 @@ extern "C"
     unsigned int motor_count; /*!< @brief number of motors reported by the driver */
     bool supports_poweroff; /*!< @brief whether the joystick supports being powered off */
   } ATTR_PACKED JOYSTICK_INFO;
+
+  //============================================================================
+  /// @defgroup cpp_kodi_addon_peripheral_Defs_Joystick_JOYSTICK_BATTERY_STATE enum JOYSTICK_BATTERY_STATE
+  /// @ingroup cpp_kodi_addon_peripheral_Defs_Joystick
+  /// @brief **Battery state**\n
+  /// How a joystick is powered.
+  ///
+  ///@{
+  typedef enum JOYSTICK_BATTERY_STATE
+  {
+    /// @brief The driver can't tell, or hasn't determined the state yet
+    JOYSTICK_BATTERY_STATE_UNKNOWN,
+
+    /// @brief Battery reporting isn't supported
+    JOYSTICK_BATTERY_STATE_NOT_SUPPORTED,
+
+    /// @brief Powered by its cable and has no battery
+    JOYSTICK_BATTERY_STATE_WIRED,
+
+    /// @brief Running on its battery
+    JOYSTICK_BATTERY_STATE_DISCHARGING,
+
+    /// @brief Charging its battery
+    JOYSTICK_BATTERY_STATE_CHARGING,
+
+    /// @brief Plugged in with a full battery
+    JOYSTICK_BATTERY_STATE_FULL,
+  } JOYSTICK_BATTERY_STATE;
+  ///@}
+  //----------------------------------------------------------------------------
+
+  /*!
+   * @brief Battery info of a joystick
+   */
+  typedef struct JOYSTICK_BATTERY
+  {
+    /// @brief How the joystick is powered
+    JOYSTICK_BATTERY_STATE state;
+
+    /// @brief Battery charge level in percent (0-100), or -1 if unknown
+    int level;
+  } ATTR_PACKED JOYSTICK_BATTERY;
 
   //============================================================================
   /// @defgroup cpp_kodi_addon_peripheral_Defs_Joystick_JOYSTICK_DRIVER_PRIMITIVE_TYPE enum JOYSTICK_DRIVER_PRIMITIVE_TYPE
@@ -724,6 +795,11 @@ extern "C"
 
     void(__cdecl* power_off_joystick)(const struct AddonInstance_Peripheral* addonInstance,
                                       unsigned int index);
+
+    PERIPHERAL_ERROR(__cdecl* get_joystick_battery)
+    (const struct AddonInstance_Peripheral* addonInstance,
+     unsigned int index,
+     struct JOYSTICK_BATTERY* battery);
     ///}
   } KodiToAddonFuncTable_Peripheral;
 

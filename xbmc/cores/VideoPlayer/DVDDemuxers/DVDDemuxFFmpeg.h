@@ -11,8 +11,10 @@
 #include "DVDDemux.h"
 #include "threads/CriticalSection.h"
 #include "threads/SystemClock.h"
+
 #include <map>
 #include <memory>
+#include <optional>
 #include <vector>
 
 extern "C" {
@@ -97,6 +99,7 @@ public:
   DemuxPacket* ReadInternal(bool keep);
 
   bool SeekTime(double time, bool backwards = false, double* startpts = NULL) override;
+  std::optional<double> GetSeekPosition() const override { return m_seekPosition; }
   bool SeekByte(int64_t pos);
   int GetStreamLength() override;
   CDemuxStream* GetStream(int iStreamId) const override;
@@ -111,6 +114,9 @@ public:
   void GetChapterName(std::string& strChapterName, int chapterIdx=-1) override;
   std::chrono::milliseconds GetChapterPos(int chapterIdx = -1) override;
   std::string GetStreamCodecName(int iStreamId) override;
+
+  bool IsStreaming() const override;
+  bool ReportsKeyFrames() const override { return true; }
 
   bool Aborted();
 
@@ -127,12 +133,19 @@ protected:
   void CreateStreams(unsigned int program = UINT_MAX);
   void DisposeStreams();
   void ParsePacket(AVPacket* pkt);
+  void SaveProbedStreamParameters();
+  void RestoreProbedStreamParameters();
+  void ClearProbedStreamParameters();
   TRANSPORT_STREAM_STATE TransportStreamAudioState();
   TRANSPORT_STREAM_STATE TransportStreamVideoState();
   bool IsTransportStreamReady();
   void ResetVideoStreams();
+  void FlushInputSeek();
   AVDictionary* GetFFMpegOptionsFromInput();
   double ConvertTimestamp(int64_t pts, int den, int num);
+#ifdef HAVE_LIBBLURAY
+  void ConvertBlurayTimestamps(DemuxPacket* packet, const AVStream* stream);
+#endif
   bool IsProgramChange();
   unsigned int HLSSelectProgram();
 
@@ -151,6 +164,7 @@ protected:
   AVIOContext* m_ioContext;
 
   double   m_currentPts; // used for stream length estimation
+  std::optional<double> m_seekPosition;
   bool     m_bMatroska;
   bool     m_bAVI;
   bool     m_bSup;
@@ -172,6 +186,21 @@ protected:
     int      result;    // result from av_read_packet
   }m_pkt;
 
+  struct AVCodecParametersDeleter
+  {
+    void operator()(AVCodecParameters* codecpar) const { avcodec_parameters_free(&codecpar); }
+  };
+
+  struct ProbedStream
+  {
+    std::unique_ptr<AVCodecParameters, AVCodecParametersDeleter> codecpar;
+    AVRational rFrameRate{0, 0};
+    AVRational avgFrameRate{0, 0};
+    AVRational sampleAspectRatio{0, 0};
+  };
+  // What avformat_find_stream_info() established, kept across the transport stream re-open.
+  std::map<int, ProbedStream> m_probedStreams;
+
   bool m_streaminfo;
   bool m_reopen = false;
   bool m_checkTransportStream;
@@ -180,4 +209,8 @@ protected:
   bool m_seekToKeyFrame = false;
   double m_startTime = 0;
   std::vector<ChapterFFmpeg> m_chapters;
+#ifdef HAVE_LIBBLURAY
+  uint64_t m_blurayReadBase{0};
+  std::map<int, uint64_t> m_blurayReadPos;
+#endif
 };

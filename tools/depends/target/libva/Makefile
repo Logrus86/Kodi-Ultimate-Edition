@@ -1,5 +1,5 @@
 include ../../Makefile.include LIBVA-VERSION ../../download-files.include
-DEPS =../../Makefile.include Makefile ../../download-files.include
+DEPS =../../Makefile.include Makefile LIBVA-VERSION ../../download-files.include
 
 MESON_BUILD_TYPE=release
 
@@ -46,7 +46,7 @@ $(LIBDYLIB): .configured-$(PLATFORM)
 	touch $@
 
 clean:
-	$(MAKE) -C $(PLATFORM) clean
+	$(NATIVEPREFIX)/bin/ninja -C $(PLATFORM)/build clean
 	rm -f .installed-$(PLATFORM) .configured-$(PLATFORM)
 
 distclean:

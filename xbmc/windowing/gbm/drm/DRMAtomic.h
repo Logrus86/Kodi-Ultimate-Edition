@@ -9,12 +9,14 @@
 #pragma once
 
 #include "DRMUtils.h"
+#include "threads/CriticalSection.h"
 #include "utils/log.h"
 
 #include <cstdint>
 #include <deque>
 #include <map>
 #include <memory>
+#include <vector>
 
 namespace KODI
 {
@@ -31,10 +33,22 @@ public:
   void FlipPage(struct gbm_bo* bo, bool rendered, bool videoLayer, bool async) override;
   bool SetVideoMode(const RESOLUTION_INFO& res, struct gbm_bo* bo) override;
   bool SetActive(bool active) override;
+  void RequestModeset() override { m_need_modeset = true; }
   bool InitDrm() override;
   void DestroyDrm() override;
   bool SupportsFencing() override { return true; }
   bool AddProperty(CDRMObject* object, const char* name, uint64_t value);
+  /*!
+   * \brief Queue a blob property. The queued request shares ownership of the blob, so it is
+   * only destroyed once every request that references its id (including the last successful
+   * request kept as fallback) has been released.
+   */
+  bool AddBlobProperty(CDRMObject* object,
+                       const char* name,
+                       const std::shared_ptr<CDRMPropertyBlob>& blob);
+
+  //! Commit one property on its own, for when no frame follows to carry it
+  bool CommitProperty(CDRMObject* object, const char* name, uint64_t value);
 
   // Probe whether any DRM device supports atomic modesetting, with no
   // connector required. Used to decide atomic-vs-legacy before falling back.
@@ -56,6 +70,7 @@ private:
     drmModeAtomicReqPtr Get() const { return m_atomicRequest.get(); }
 
     bool AddProperty(CDRMObject* object, const char* name, uint64_t value);
+    void HoldBlob(std::shared_ptr<CDRMPropertyBlob> blob) { m_blobs.push_back(std::move(blob)); }
     void CacheProperties();
     void LogAtomicRequest();
 
@@ -66,6 +81,8 @@ private:
         uint8_t logLevel, std::map<CDRMObject*, std::map<uint32_t, uint64_t>>& atomicRequestItems);
 
     std::map<CDRMObject*, std::map<uint32_t, uint64_t>> m_atomicRequestItems;
+    // blobs referenced by id in this request, must outlive it
+    std::vector<std::shared_ptr<CDRMPropertyBlob>> m_blobs;
 
     struct DrmModeAtomicReqDeleter
     {
@@ -76,6 +93,9 @@ private:
   };
 
   CDRMAtomicRequest* m_req = nullptr;
+  // Guards m_req: properties may be queued from the video thread (e.g. live HDR metadata
+  // refresh) while the render thread builds and commits the request in FlipPage().
+  CCriticalSection m_reqLock;
   std::deque<std::unique_ptr<CDRMAtomicRequest>> m_atomicRequestQueue;
 };
 

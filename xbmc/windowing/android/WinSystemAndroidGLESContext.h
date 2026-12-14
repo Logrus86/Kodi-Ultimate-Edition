@@ -38,8 +38,10 @@ public:
   std::unique_ptr<CVideoSync> GetVideoSync(CVideoReferenceClock* clock) override;
 
   float GetFrameLatencyAdjustment() override;
-  bool IsHDRDisplay() override;
   bool SetHDR(const VideoPicture* videoPicture) override;
+  int GetOutputBitDepth() const override;
+  KODI::UTILS::Eotf GetEotf() const override;
+  KODI::UTILS::Colorimetry GetColorimetry() const override;
 
   EGLDisplay GetEGLDisplay() const;
   EGLSurface GetEGLSurface() const;

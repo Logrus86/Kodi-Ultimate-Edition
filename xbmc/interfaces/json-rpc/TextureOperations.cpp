@@ -20,7 +20,7 @@
 
 using namespace JSONRPC;
 
-JSONRPC_STATUS CTextureOperations::GetTextures(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CTextureOperations::GetTextures(const CVariant& parameterObject, CVariant& result)
 {
   CFileItemList listItems;
 
@@ -43,11 +43,16 @@ JSONRPC_STATUS CTextureOperations::GetTextures(const std::string &method, ITrans
       xspObj = filter;
 
     // decipher the rules
-    CDatabaseQueryRuleCombination rule;
-    if (!rule.Load(xspObj, &db))
+    CTextureRuleGroup rule;
+    if (!rule.Load(xspObj))
       return InvalidParams;
 
-    dbFilter.AppendWhere(rule.GetWhereClause(db, ""));
+    const std::optional<std::string> where = rule.GetWhereClause(db, {});
+    if (!where)
+    {
+      return InvalidParams;
+    }
+    dbFilter.AppendWhere(*where);
   }
 
   // fetch textures from the database
@@ -88,7 +93,7 @@ JSONRPC_STATUS CTextureOperations::GetTextures(const std::string &method, ITrans
   return OK;
 }
 
-JSONRPC_STATUS CTextureOperations::RemoveTexture(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result)
+JSONRPC_STATUS CTextureOperations::RemoveTexture(const CVariant& parameterObject, CVariant& result)
 {
   int id = (int)parameterObject["textureid"].asInteger();
 

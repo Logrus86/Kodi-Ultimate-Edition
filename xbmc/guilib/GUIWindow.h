@@ -122,6 +122,8 @@ public:
   void DynamicResourceAlloc(bool bOnOff) override;
   virtual bool IsDialog() const { return false; }
   virtual bool IsDialogRunning() const { return false; }
+  //! Whether a dialog draws in RenderEx(), which windows are always given
+  virtual bool WantsRenderEx() const { return false; }
   virtual bool IsModalDialog() const { return false; }
   virtual bool IsMediaWindow() const { return false; }
   virtual bool HasListItems() const { return false; }
@@ -247,6 +249,9 @@ protected:
   RESOLUTION_INFO m_coordsRes; // resolution that the window coordinates are in.
   bool m_needsScaling;
   bool m_windowLoaded;  // true if the window's xml file has been loaded
+  //! bumped whenever the controls are cleared, so a control held across a call that may
+  //! destroy the tree can be told apart from one that is still alive
+  uint32_t m_controlsGeneration{0};
   LOAD_TYPE m_loadType;
   bool m_dynamicResourceAlloc;
   bool m_closing;

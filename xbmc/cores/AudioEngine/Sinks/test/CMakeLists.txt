@@ -1,4 +1,7 @@
-set(SOURCES TestActiveAEDeviceChange.cpp)
+set(SOURCES TestActiveAEDeviceChange.cpp
+            TestAESinkNULL.cpp
+            TestActiveAEErrorRetry.cpp
+            TestWasmAudioRing.cpp)
 
 if(MACOSX)
   list(APPEND SOURCES TestAESinkDARWINOSX.cpp)

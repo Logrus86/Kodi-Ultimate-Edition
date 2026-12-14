@@ -197,6 +197,14 @@ public:
   */
   void UnlockFrameMoveGuard();
 
+  CCriticalSection& GetFrameMoveGuard() { return m_frameMoveGuard; }
+
+  /*!
+  \brief Stops the service add-ons, letting calls from outside kodi through until they have
+  stopped. Call it without holding a lock those calls may need, such as the profile lock.
+  */
+  void StopServiceAddons();
+
 protected:
   bool OnSettingsSaving() const override;
   void PlaybackCleanup();
@@ -240,10 +248,28 @@ public:
 private:
   void PrintStartupLog();
   void ResetCurrentItem();
+  void RunIteration();
+#ifdef TARGET_WASM
+  void WasmRunIteration();
+#endif
+
+  /*!
+   \brief Take note of where the picture has just been drawn, and confine the GUI to it if the
+   viewer asked for that.
+   The rectangle is read from the renderer rather than computed, so what is published is what
+   happened. Runs before the window manager processes, which computes its dirty regions through
+   the same transform it later renders through: changing the confinement between the two would
+   leave the interface drawn in one place and repainted in another.
+   */
+  void UpdateDrawnPicture();
+
+  //! \brief Whether the last UpdateDrawnPicture() had a picture on screen.
+  bool m_drawnPictureLive{false};
 
   mutable CCriticalSection m_critSection; /*!< critical section for all changes to this class, except for changes to triggers */
 
   CCriticalSection m_frameMoveGuard;              /*!< critical section for synchronizing GUI actions from inside and outside (python) */
+  bool m_frameMoveGuardReleased{false}; /*!< StopServiceAddons() has released m_frameMoveGuard */
   std::atomic_uint m_WaitingExternalCalls;        /*!< counts threads which are waiting to be processed in FrameMove */
   unsigned int m_ProcessedExternalCalls = 0;      /*!< counts calls which are processed during one "door open" cycle in FrameMove */
   unsigned int m_ProcessedExternalDecay = 0;      /*!< counts to close door after a few frames of no python activity */

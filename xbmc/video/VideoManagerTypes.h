@@ -10,6 +10,8 @@
 
 #include "media/MediaType.h"
 
+#include <cstdint>
+
 enum class VideoAssetTypeOwner
 {
   UNKNOWN = -1,
@@ -35,10 +37,26 @@ enum class MediaRole
   Parent
 };
 
+enum class VersionConversionResult : uint8_t
+{
+  SUCCESS,
+  CANCELLED,
+  FAILED,
+  NOT_NEEDED,
+  NOT_ALLOWED
+};
+
 static constexpr int VIDEO_VERSION_ID_BEGIN = 40400;
 static constexpr int VIDEO_VERSION_ID_END = 40800;
 static constexpr int VIDEO_VERSION_ID_DEFAULT = VIDEO_VERSION_ID_BEGIN;
 static constexpr int VIDEO_VERSION_ID_ALL = 0;
+
+//! The kinds of video extra (eg. "Deleted scenes"), within the range above
+static constexpr int VIDEO_EXTRA_ID_BEGIN = 40500;
+static constexpr int VIDEO_EXTRA_ID_END = 40699;
+//! What an extra of a kind is called (eg. "Deleted scene: {0:s}"), which are not types
+static constexpr int VIDEO_EXTRA_NAME_ID_BEGIN = 40700;
+static constexpr int VIDEO_EXTRA_NAME_ID_END = 40799;
 
 struct VideoAssetInfo
 {
@@ -46,6 +64,11 @@ struct VideoAssetInfo
   int m_assetTypeId{-1};
   std::string m_assetTypeName;
   int m_idMedia{-1};
-  MediaType m_mediaType{MediaTypeNone};
+  KODI::MEDIA::TYPE m_mediaType{KODI::MEDIA::TYPE::NONE};
   VideoAssetType m_assetType{VideoAssetType::UNKNOWN};
+
+  //! Whether the file is a movie's version or extra
+  bool IsAsset() const { return m_assetType != VideoAssetType::UNKNOWN; }
+  //! Whether the file is a movie's asset of this type
+  bool IsAsset(VideoAssetType type) const { return m_assetType == type; }
 };

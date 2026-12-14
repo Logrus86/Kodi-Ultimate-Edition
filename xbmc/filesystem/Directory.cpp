@@ -196,7 +196,7 @@ bool CDirectory::GetDirectory(const CURL& url,
 
         if (!result)
         {
-          // @TODO ProcessRequirements() can bring up the keyboard input dialog
+          //! @todo ProcessRequirements() can bring up the keyboard input dialog
           // filesystem must not depend on GUI
           if (CServiceBroker::GetAppMessenger()->IsProcessThread() &&
               pDirectory->ProcessRequirements())
@@ -258,28 +258,15 @@ bool CDirectory::GetDirectory(const CURL& url,
     if (!pDirectory->AllowAll())
     {
       pDirectory->SetMask(hints.mask);
-      for (int i = 0; i < items.Size(); ++i)
-      {
-        CFileItemPtr item = items[i];
-        if (!item->IsFolder() && !pDirectory->IsAllowed(item->GetURL()))
-        {
-          items.Remove(i);
-          i--; // don't confuse loop
-        }
-      }
+      erase_if(items, [&pDirectory](const std::shared_ptr<CFileItem>& item)
+               { return !item->IsFolder() && !pDirectory->IsAllowed(item->GetURL()); });
     }
     // filter hidden files
     //! @todo we shouldn't be checking the gui setting here, callers should use getHidden instead
     if (!CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_FILELISTS_SHOWHIDDEN) && !(hints.flags & DIR_FLAG_GET_HIDDEN))
     {
-      for (int i = 0; i < items.Size(); ++i)
-      {
-        if (items[i]->GetProperty("file:hidden").asBoolean())
-        {
-          items.Remove(i);
-          i--; // don't confuse loop
-        }
-      }
+      erase_if(items, [](const std::shared_ptr<CFileItem>& item)
+               { return item->GetProperty("file:hidden").asBoolean(); });
     }
 
     //  Should any of the files we read be treated as a directory?
@@ -355,11 +342,15 @@ bool CDirectory::Create(const CURL& url)
 {
   try
   {
-    CURL authURL = URIUtils::AddCredentials(URIUtils::SubstitutePath(url));
+    const CURL realURL = URIUtils::SubstitutePath(url);
+    CURL authURL = URIUtils::AddCredentials(realURL);
 
     std::unique_ptr<IDirectory> pDirectory(CDirectoryFactory::Create(authURL));
     if (pDirectory && pDirectory->Create(authURL))
+    {
+      g_directoryCache.ClearFile(realURL);
       return true;
+    }
   }
   XBMCCOMMONS_HANDLE_UNCHECKED
   catch (...) { CLog::Log(LOGERROR, "{} - Unhandled exception", __FUNCTION__); }

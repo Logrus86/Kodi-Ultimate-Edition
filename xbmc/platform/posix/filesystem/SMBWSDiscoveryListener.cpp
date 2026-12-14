@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <mutex>
 #include <stdio.h>
@@ -159,10 +160,11 @@ CWSDiscoveryListenerUDP::~CWSDiscoveryListenerUDP()
 {
 }
 
-void CWSDiscoveryListenerUDP::Stop()
+void CWSDiscoveryListenerUDP::Stop(bool bWait)
 {
-  StopThread(true);
-  CLog::Log(LOGINFO, "CWSDiscoveryListenerUDP::Stop - Stopped");
+  StopThread(bWait);
+  if (bWait && m_started.exchange(false))
+    CLog::Log(LOGINFO, "CWSDiscoveryListenerUDP::Stop - Stopped");
 }
 
 void CWSDiscoveryListenerUDP::Start()
@@ -178,6 +180,7 @@ void CWSDiscoveryListenerUDP::Start()
   WSInstance.SetItems(m_vecWSDInfo);
 
   // Create thread and set low priority
+  m_started = true;
   Create();
   SetPriority(ThreadPriority::LOWEST);
   CLog::Log(LOGINFO, "CWSDiscoveryListenerUDP::Start - Started");
@@ -258,7 +261,7 @@ void CWSDiscoveryListenerUDP::Process()
   while (!m_bStop)
   {
     FD_SET(fd, &rset);
-    timeout.tv_sec = 3;
+    timeout.tv_sec = 1;
     timeout.tv_usec = 0;
     nready = select((fd + 1), &rset, NULL, NULL, &timeout);
 
@@ -274,7 +277,9 @@ void CWSDiscoveryListenerUDP::Process()
       bufferoutput = "";
       char msgbuf[UDPBUFFSIZE];
       socklen_t addrlen = sizeof(addr);
-      int nbytes = recvfrom(fd, msgbuf, UDPBUFFSIZE, 0, (struct sockaddr*)&addr, &addrlen);
+      int nbytes = recvfrom(fd, msgbuf, UDPBUFFSIZE - 1, 0, (struct sockaddr*)&addr, &addrlen);
+      if (nbytes <= 0)
+        continue;
       msgbuf[nbytes] = '\0';
       // turn msgbuf into std::string
       bufferoutput.append(msgbuf, nbytes);
@@ -341,6 +346,9 @@ bool CWSDiscoveryListenerUDP::DispatchCommand()
     {
       ret = sendto(fd, sendCommand.commandMsg.c_str(), sendCommand.commandMsg.size(), 0,
                    (struct sockaddr*)&sendCommand.address, sizeof(sendCommand.address));
+      // Persistent failure, e.g. no local network access yet
+      if (ret == -1 && errno != EINTR)
+        CThread::Sleep(std::chrono::seconds(1));
     } while (ret == -1 && !m_bStop);
     std::chrono::seconds sec(1);
     CThread::Sleep(sec);

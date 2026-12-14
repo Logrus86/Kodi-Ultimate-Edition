@@ -136,15 +136,6 @@ public:
   static std::wstring& TrimLeft(std::wstring& str);
   static std::wstring& TrimRight(std::wstring& str);
 
-  /*! \brief Check if the character is a special character.
-
-   A special character is not an alphanumeric character, and is not useful to provide information
-
-   \param c Input character to be checked
-   */
-  [[nodiscard]] static bool IsSpecialCharacter(char c) noexcept;
-
-  [[nodiscard]] static std::string ReplaceSpecialCharactersWithSpace(std::string_view str);
   static int Replace(std::string& str, char oldChar, char newChar) noexcept;
   static int Replace(std::string& str, std::string_view oldStr, std::string_view newStr);
   static int Replace(std::wstring& str, std::wstring_view oldStr, std::wstring_view newStr);
@@ -287,13 +278,13 @@ public:
   [[nodiscard]] static std::vector<std::string> SplitMulti(std::span<const std::string_view> input,
                                                            std::span<const std::string> delimiters,
                                                            size_t iMaxStrings = 0);
-  [[nodiscard]] static int FindNumber(std::string_view strInput, std::string_view strFind) noexcept;
   [[nodiscard]] static int64_t AlphaNumericCompare(std::wstring_view left,
                                                    std::wstring_view right) noexcept;
   [[nodiscard]] static int AlphaNumericCollation(int nKey1,
                                                  const void* pKey1,
                                                  int nKey2,
                                                  const void* pKey2) noexcept;
+
   [[nodiscard]] static long TimeStringToSeconds(std::string_view timeString);
   static void RemoveCRLF(std::string& strLine) noexcept;
 
@@ -336,40 +327,52 @@ public:
   /* The next several isasciiXX and asciiXXvalue functions are locale independent (US-ASCII only),
    * as opposed to standard ::isXX (::isalpha, ::isdigit...) which are locale dependent.
    * Next functions get parameter as char and don't need double cast ((int)(unsigned char) is required for standard functions). */
-  [[nodiscard]] inline static bool isasciidigit(char chr) noexcept // locale independent
+  [[nodiscard]] constexpr static bool isasciidigit(char chr) noexcept // locale independent
   {
     return chr >= '0' && chr <= '9';
   }
-  [[nodiscard]] inline static bool isasciixdigit(char chr) noexcept // locale independent
+  [[nodiscard]] constexpr static bool isasciixdigit(char chr) noexcept // locale independent
   {
     return (chr >= '0' && chr <= '9') || (chr >= 'a' && chr <= 'f') || (chr >= 'A' && chr <= 'F');
   }
   [[nodiscard]] static int asciidigitvalue(char chr) noexcept; // locale independent
   [[nodiscard]] static int asciixdigitvalue(char chr) noexcept; // locale independent
-  [[nodiscard]] inline static bool isasciiuppercaseletter(char chr) noexcept // locale independent
+  [[nodiscard]] constexpr static bool isasciiuppercaseletter(
+      char chr) noexcept // locale independent
   {
     return (chr >= 'A' && chr <= 'Z');
   }
-  [[nodiscard]] inline static bool isasciilowercaseletter(char chr) noexcept // locale independent
+  [[nodiscard]] constexpr static bool isasciilowercaseletter(
+      char chr) noexcept // locale independent
   {
     return (chr >= 'a' && chr <= 'z');
   }
-  [[nodiscard]] inline static bool isasciiletter(char chr) noexcept // locale independent
+  [[nodiscard]] constexpr static bool isasciiletter(char chr) noexcept // locale independent
   {
     return isasciiuppercaseletter(chr) || isasciilowercaseletter(chr);
   }
-  [[nodiscard]] inline static bool IsAsciiLetters(
+  [[nodiscard]] constexpr static bool IsAsciiLetters(
       std::string_view str) noexcept // locale independent
   {
     return std::ranges::all_of(str, [](char c) { return StringUtils::isasciiletter(c); }, {});
   }
-  [[nodiscard]] inline static bool isasciialphanum(char chr) noexcept // locale independent
+  [[nodiscard]] constexpr static bool isasciialphanum(char chr) noexcept // locale independent
   {
     return isasciiletter(chr) || isasciidigit(chr);
   }
   [[nodiscard]] constexpr static char ToLowerAscii(char c) noexcept // locale independent
   {
     return 'A' <= c && c <= 'Z' ? c - 'A' + 'a' : c;
+  }
+  [[nodiscard]] constexpr static bool isasciiwhitespace(char chr) noexcept // locale independent
+  {
+    return chr == ' ' || chr == '\t' || chr == '\n' || chr == '\v' || chr == '\f' || chr == '\r';
+  }
+  [[nodiscard]] constexpr static bool IsAsciiTrimmed(
+      std::string_view str) noexcept // locale independent
+  {
+    return str.empty() || (!StringUtils::isasciiwhitespace(str.front()) &&
+                           !StringUtils::isasciiwhitespace(str.back()));
   }
   [[nodiscard]] static std::string SizeToString(int64_t size);
   static const std::string Empty;
@@ -383,7 +386,6 @@ public:
   [[nodiscard]] static std::string ISODateToLocalizedDate(std::string_view strIsoDate);
   static void WordToDigits(std::string& word) noexcept;
   [[nodiscard]] static std::string CreateUUID();
-  [[nodiscard]] static bool ValidateUUID(const std::string& uuid); // NB only validates syntax
   [[nodiscard]] static double CompareFuzzy(std::string_view left, std::string_view right) noexcept;
   [[nodiscard]] static int FindBestMatch(std::string_view str,
                                          std::span<const std::string_view> strings,

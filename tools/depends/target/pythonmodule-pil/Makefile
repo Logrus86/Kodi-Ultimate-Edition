@@ -1,7 +1,6 @@
 include ../../Makefile.include PYTHONMODULE-PIL-VERSION ../../download-files.include
 DEPS= ../../Makefile.include Makefile PYTHONMODULE-PIL-VERSION ../../download-files.include \
-                                  pillow-crosscompile.patch \
-                                  12-android-multi-phase.patch
+                                  pillow-crosscompile.patch
 
 PYTHONPATH=$(PYTHON_SITE_PKG)
 PILPATH=$(PYTHONPATH)
@@ -19,10 +18,6 @@ ifeq ($(OS),android)
   PILPATHLIB=$(PILPATH)/lib
   PYTHONPATH=$(PILPATH):$(PYTHON_SITE_PKG)
   LDFLAGS+= -L$(PREFIX)/lib/dummy-lib$(APP_NAME)/ -l$(APP_NAME) -lm
-else ifeq ($(OS),darwin_embedded)
-  PILPATH=$(PREFIX)/share/$(APP_NAME)/addons/script.module.pil
-  PILPATHLIB=$(PILPATH)/lib
-  PYTHONPATH=$(PILPATH):$(PYTHON_SITE_PKG)
 endif
 
 SED_FLAG=-i
@@ -41,7 +36,13 @@ ifeq (darwin, $(findstring darwin, $(HOST)))
   endif
 
   ifneq ($(OS),android)
-    LDSHARED:=$(CC) -bundle -undefined dynamic_lookup $(LDFLAGS)
+    ifeq ($(OS), darwin_embedded)
+      # AppStore Connect doesn't allow files of type bundle
+      OUTPUT_FILE_TYPE_ARG=-dynamiclib
+    else
+      OUTPUT_FILE_TYPE_ARG=-bundle
+    endif
+    LDSHARED:=$(CC) $(OUTPUT_FILE_TYPE_ARG) -undefined dynamic_lookup $(LDFLAGS)
     ZLIB_ROOT=$(SDKROOT)/usr
   endif
 endif
@@ -55,7 +56,7 @@ export ZLIB_ROOT
 
 BUILD_OPTS=--plat-name $(OS)-$(CPU) --disable-jpeg2000 --disable-webp --disable-imagequant --disable-tiff --disable-xcb --disable-lcms --disable-platform-guessing
 
-export CC CFLAGS AR RANLIB
+export CC CFLAGS CPPFLAGS AR RANLIB
 export PYTHONXINCLUDE=$(PREFIX)/include/python$(PYTHON_VERSION)
 export LDSHARED LDFLAGS PYTHONPATH
 export SETUPTOOLS_EXT_SUFFIX=.so
@@ -67,15 +68,10 @@ all: .installed-$(PLATFORM)
 	rm -rf $(PLATFORM)/*; mkdir -p $(PLATFORM)
 	cd $(PLATFORM); $(ARCHIVE_TOOL) $(ARCHIVE_TOOL_FLAGS) $(TARBALLS_LOCATION)/$(ARCHIVE)
 	cd $(PLATFORM); patch -p1 -i ../pillow-crosscompile.patch
-ifeq ($(OS),android)
-	cd $(PLATFORM); patch -p1 -i ../12-android-multi-phase.patch
-endif
 	touch $@
 
 $(PILPATHLIB):
 ifeq ($(OS),android)
-	mkdir -p $(PILPATHLIB)
-else ifeq ($(OS),darwin_embedded)
 	mkdir -p $(PILPATHLIB)
 endif
 
@@ -89,8 +85,6 @@ ifeq ($(OS),android)
                           -e "s/\.*with.*joinpath('\(.*\)').*/__file__ = os.path.join(os.environ[\"KODI_ANDROID_LIBS\"], '\1')/" \
                           -e 's/^        /    /' \
                               _imaging*.py
-else ifeq ($(OS),darwin_embedded)
-	unzip -o $(PLATFORM)/dist/pillow-*.egg -d $(PILPATHLIB)
 else ifeq ($(TARGET_PLATFORM),webos)
 	unzip -o $(PLATFORM)/dist/pillow-*.egg -d $(PILPATH)
 endif

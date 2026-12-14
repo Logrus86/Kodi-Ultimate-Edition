@@ -11,7 +11,6 @@
 #include "FileItem.h"
 #include "FileItemList.h"
 #include "GUIInfoManager.h"
-#include "LangInfo.h"
 #include "ServiceBroker.h"
 #include "addons/addoninfo/AddonInfo.h"
 #include "addons/addoninfo/AddonType.h"
@@ -20,6 +19,7 @@
 #include "addons/settings/SettingUrlEncodedString.h"
 #include "filesystem/Directory.h"
 #include "guilib/GUIComponent.h"
+#include "language/LangInfo.h"
 #include "messaging/ApplicationMessenger.h"
 #include "resources/LocalizeStrings.h"
 #include "resources/ResourcesComponent.h"
@@ -1232,7 +1232,9 @@ SettingPtr CAddonSettings::InitializeFromOldSettingEnums(
   {
     for (uint32_t hour = 0; hour < 24; hour++)
       values.emplace_back(
-          CDateTime(2000, 1, 1, hour, 0, 0).GetAsLocalizedTime(g_langInfo.GetTimeFormat(), false));
+          CDateTime(2000, 1, 1, hour, 0, 0)
+              .GetAsLocalizedTime(
+                  CServiceBroker::GetResourcesComponent().GetLangInfo().GetTimeFormat(), false));
   }
   else
     values = StringUtils::Split(settingValues, OldSettingValuesSeparator);

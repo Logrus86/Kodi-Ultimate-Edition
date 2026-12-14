@@ -1,4 +1,6 @@
-set(SOURCES RenderContext.cpp
+set(SOURCES HdrOutput.cpp
+            RenderBezel.cpp
+            RenderContext.cpp
             RenderSettings.cpp
             RenderTranslator.cpp
             RenderUtils.cpp
@@ -6,7 +8,9 @@ set(SOURCES RenderContext.cpp
             RPRenderManager.cpp
 )
 
-set(HEADERS IRenderManager.h
+set(HEADERS HdrOutput.h
+            IRenderManager.h
+            RenderBezel.h
             RenderContext.h
             RenderSettings.h
             RenderTranslator.h

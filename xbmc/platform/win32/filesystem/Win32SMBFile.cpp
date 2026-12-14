@@ -10,6 +10,7 @@
 
 #include "URL.h"
 #include "Win32SMBDirectory.h"
+#include "filesystem/PlatformFileSystem.h"
 
 #include "platform/win32/WIN32Util.h"
 
@@ -23,9 +24,9 @@ using namespace XFILE;
 static bool worthTryToConnect(const DWORD lastErr)
 {
   return lastErr != ERROR_INVALID_DATA && // used to indicate internal errors
-         lastErr != ERROR_FILE_NOT_FOUND      && lastErr != ERROR_BAD_NET_NAME  &&
-         lastErr != ERROR_NO_NET_OR_BAD_PATH  && lastErr != ERROR_NO_NETWORK    &&
-         lastErr != ERROR_BAD_NETPATH;
+         lastErr != ERROR_FILE_NOT_FOUND && lastErr != ERROR_BAD_NET_NAME &&
+         lastErr != ERROR_NO_NET_OR_BAD_PATH && lastErr != ERROR_NO_NETWORK &&
+         lastErr != ERROR_BAD_NETPATH && lastErr != ERROR_PATH_NOT_FOUND;
 }
 
 
@@ -142,4 +143,9 @@ int CWin32SMBFile::Stat(const CURL& url, struct __stat64* statData)
     return -1;
 
   return CWin32File::Stat(url, statData);
+}
+
+IFile* XFILE::CreateSMBFile()
+{
+  return new CWin32SMBFile();
 }

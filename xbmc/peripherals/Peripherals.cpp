@@ -20,6 +20,7 @@
 
 #include <mutex>
 #include <utility>
+#include <variant>
 #if defined(TARGET_ANDROID)
 #include "platform/android/peripherals/PeripheralBusAndroid.h"
 #elif defined(TARGET_DARWIN)
@@ -141,7 +142,7 @@ void CPeripherals::Initialise()
   m_eventScanner->Start();
 
   CServiceBroker::GetAppMessenger()->RegisterReceiver(this);
-  CServiceBroker::GetAnnouncementManager()->AddAnnouncer(this, ANNOUNCEMENT::Player);
+  CServiceBroker::GetAnnouncementManager()->AddAnnouncer(this, ANNOUNCEMENT::System);
 
   // Register for GUI messages
   CGUIComponent* gui = CServiceBroker::GetGUI();
@@ -616,7 +617,10 @@ void CPeripherals::GetSettingsFromMappingsFile(
     SettingPtr setting;
     std::string strKey = XMLUtils::GetAttribute(currentNode, "key");
     if (strKey.empty())
+    {
+      currentNode = currentNode->NextSiblingElement("setting");
       continue;
+    }
 
     std::string strSettingsType = XMLUtils::GetAttribute(currentNode, "type");
     int iLabelId = currentNode->Attribute("label") ? atoi(currentNode->Attribute("label")) : -1;
@@ -683,7 +687,7 @@ void CPeripherals::GetSettingsFromMappingsFile(
 
       /* set the order */
       int iOrder = 0;
-      currentNode->Attribute("order", std::to_string(iOrder).c_str());
+      currentNode->QueryIntAttribute("order", &iOrder);
       /* if the order attribute is invalid or 0, then the setting will be added at the end */
       if (iOrder < 0)
         iOrder = 0;
@@ -857,6 +861,50 @@ bool CPeripherals::ToggleDeviceState(CecStateChange mode /*= STATE_SWITCH_TOGGLE
   }
 
   return ret;
+}
+
+CecPowerStatus CPeripherals::GetDevicePowerStatus(const std::string& adapterName /* = "" */)
+{
+  PeripheralVector peripherals;
+
+  if (SupportsCEC() && GetPeripheralsWithFeature(peripherals, FEATURE_CEC))
+  {
+    for (const auto& peripheral : peripherals)
+    {
+      /* an empty name matches every adapter, so the first one that has a status is returned */
+      if (!adapterName.empty() &&
+          !StringUtils::EqualsNoCase(peripheral->DeviceName(), adapterName) &&
+          !StringUtils::EqualsNoCase(peripheral->Location(), adapterName))
+        continue;
+
+      std::shared_ptr<CPeripheralCecAdapter> cecDevice =
+          std::static_pointer_cast<CPeripheralCecAdapter>(peripheral);
+
+      /* adapters that aren't running report NO_ADAPTER, so keep looking */
+      const CecPowerStatus status = cecDevice->GetDevicePowerStatus();
+      if (status != CecPowerStatus::NO_ADAPTER)
+        return status;
+    }
+  }
+
+  return CecPowerStatus::NO_ADAPTER;
+}
+
+std::vector<std::string> CPeripherals::GetCecAdapterNames() const
+{
+  std::vector<std::string> names;
+
+  if (SupportsCEC())
+  {
+    PeripheralVector peripherals;
+    GetPeripheralsWithFeature(peripherals, FEATURE_CEC);
+
+    for (const auto& peripheral : peripherals)
+      names.emplace_back(peripheral->DeviceName().empty() ? peripheral->Location()
+                                                          : peripheral->DeviceName());
+  }
+
+  return names;
 }
 
 EventPollHandlePtr CPeripherals::RegisterEventPoller()
@@ -1059,19 +1107,13 @@ int CPeripherals::GetMessageMask()
   return TMSG_MASK_PERIPHERALS;
 }
 
-void CPeripherals::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
-                            const std::string& sender,
-                            const std::string& message,
-                            const CVariant& data)
+void CPeripherals::OnSystemEvent(const ANNOUNCEMENT::SystemEvent& event)
 {
-  if (sender == ANNOUNCEMENT::CAnnouncementManager::ANNOUNCEMENT_SENDER)
+  if (std::holds_alternative<ANNOUNCEMENT::EVENT::SYSTEM::Quit>(event))
   {
-    if (message == "OnQuit")
-    {
-      if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
-              CSettings::SETTING_INPUT_CONTROLLERPOWEROFF))
-        PowerOffDevices();
-    }
+    if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+            CSettings::SETTING_INPUT_CONTROLLERPOWEROFF))
+      PowerOffDevices();
   }
 }
 

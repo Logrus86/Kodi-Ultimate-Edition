@@ -35,10 +35,10 @@
 #include "network/dacp/dacp.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
+#include "utils/ArtTypes.h"
 #include "utils/EndianSwap.h"
 #include "utils/StringUtils.h"
 #include "utils/SystemInfo.h"
-#include "utils/Variant.h"
 #include "utils/log.h"
 
 #include <cstring>
@@ -46,6 +46,7 @@
 #include <mutex>
 #include <string>
 #include <utility>
+#include <variant>
 
 #if !defined(TARGET_WINDOWS)
 #pragma GCC diagnostic ignored "-Wwrite-strings"
@@ -150,6 +151,23 @@ void CAirTunesServer::RefreshCoverArt(const char *outputFilename/* = NULL*/)
   //update the ui
   CGUIMessage msg(GUI_MSG_NOTIFY_ALL,0,0,GUI_MSG_REFRESH_THUMBS);
   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
+
+  // The info manager and the application hold separate items; only the latter is serialised.
+  const std::string pipeName =
+      ServerInstance != nullptr && ServerInstance->m_pPipe != nullptr
+          ? ServerInstance->m_pPipe->GetName()
+          : std::string{};
+  if (!pipeName.empty())
+  {
+    // UpdateInfo overwrites the mime type, and an empty url clears the previous thumbnail.
+    CFileItem* item = new CFileItem();
+    item->SetPath(pipeName);
+    item->SetMimeType("audio/x-xbmc-pcm");
+    item->SetArt(KODI::ART::TYPE::THUMB, CFile::Exists(coverArtFile) ? coverArtFile : "");
+
+    CServiceBroker::GetAppMessenger()->PostMsg(TMSG_UPDATE_PLAYER_ITEM, -1, -1,
+                                               static_cast<void*>(item));
+  }
 }
 
 void CAirTunesServer::SetMetadataFromBuffer(const char *buffer, unsigned int size)
@@ -168,35 +186,32 @@ void CAirTunesServer::SetMetadataFromBuffer(const char *buffer, unsigned int siz
   RefreshMetadata();
 }
 
-void CAirTunesServer::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
-                               const std::string& sender,
-                               const std::string& message,
-                               const CVariant& data)
+void CAirTunesServer::OnPlayerEvent(const ANNOUNCEMENT::PlayerEvent& event)
 {
-  if (sender == ANNOUNCEMENT::CAnnouncementManager::ANNOUNCEMENT_SENDER)
+  namespace PLAYER = ANNOUNCEMENT::EVENT::PLAYER;
+  if ((std::holds_alternative<PLAYER::Play>(event) ||
+       std::holds_alternative<PLAYER::Resume>(event)) &&
+      m_streamStarted)
   {
-    if ((message == "OnPlay" || message == "OnResume") && m_streamStarted)
-    {
-      RefreshMetadata();
-      RefreshCoverArt();
-      std::unique_lock lock(m_dacpLock);
-      if (m_pDACP)
-        m_pDACP->Play();
-    }
+    RefreshMetadata();
+    RefreshCoverArt();
+    std::unique_lock lock(m_dacpLock);
+    if (m_pDACP)
+      m_pDACP->Play();
+  }
 
-    if (message == "OnStop" && m_streamStarted)
-    {
-      std::unique_lock lock(m_dacpLock);
-      if (m_pDACP)
-        m_pDACP->Stop();
-    }
+  if (std::holds_alternative<PLAYER::Stop>(event) && m_streamStarted)
+  {
+    std::unique_lock lock(m_dacpLock);
+    if (m_pDACP)
+      m_pDACP->Stop();
+  }
 
-    if (message == "OnPause" && m_streamStarted)
-    {
-      std::unique_lock lock(m_dacpLock);
-      if (m_pDACP)
-        m_pDACP->Pause();
-    }
+  if (std::holds_alternative<PLAYER::Pause>(event) && m_streamStarted)
+  {
+    std::unique_lock lock(m_dacpLock);
+    if (m_pDACP)
+      m_pDACP->Pause();
   }
 }
 
@@ -296,10 +311,16 @@ void CAirTunesServer::SetCoverArtFromBuffer(const char *buffer, unsigned int siz
   XFILE::CFile tmpFile;
   std::string tmpFilename = TMP_COVERART_PATH_PNG;
 
-  if(!size)
-    return;
-
   std::unique_lock lock(m_metadataLock);
+
+  // A track without art, so the previous track's cover must not stay on disk and on screen
+  if (!size)
+  {
+    XFILE::CFile::Delete(TMP_COVERART_PATH_JPG);
+    XFILE::CFile::Delete(TMP_COVERART_PATH_PNG);
+    RefreshCoverArt();
+    return;
+  }
 
   if (IsJPEG(buffer, size))
     tmpFilename = TMP_COVERART_PATH_JPG;

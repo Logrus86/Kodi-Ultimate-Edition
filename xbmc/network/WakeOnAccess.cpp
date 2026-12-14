@@ -56,6 +56,7 @@
 #define DEFAULT_WAIT_FOR_SERVICES_SEC (5)    // wait 5 seconds after host go online to launch file sharing daemons
 
 using namespace std::chrono_literals;
+using KODI::MEDIA::MediaSection;
 
 static CDateTime upnpInitReady;
 
@@ -215,7 +216,9 @@ bool CMACDiscoveryJob::DoWork()
     return false;
   }
 
-  const std::vector<CNetworkInterface*>& ifaces = CServiceBroker::GetNetwork().GetInterfaceList();
+  auto& network = CServiceBroker::GetNetwork();
+  [[maybe_unused]] auto interfaceListLock = network.LockInterfaceList();
+  const std::vector<CNetworkInterface*>& ifaces = network.GetInterfaceList();
   for (const auto& it : ifaces)
   {
     if (it->GetHostMacAddress(ipAddress, m_macAddress))
@@ -384,13 +387,23 @@ public:
     m_hostOnline = success;
   }
 
-  static bool Ping(const CWakeOnAccess::WakeUpEntry& server, unsigned timeOutMs = 2000)
+  static bool Ping(const CWakeOnAccess::WakeUpEntry& server,
+                   std::chrono::milliseconds timeout = std::chrono::milliseconds(2000))
   {
     if (server.upnpUuid.empty())
     {
       unsigned long dst_ip = HostToIP(server.host);
 
-      return CServiceBroker::GetNetwork().PingHost(dst_ip, server.ping_port, timeOutMs, server.ping_mode & 1);
+      if (server.ping_port == 0)
+      {
+        return CServiceBroker::GetNetwork().IcmpPing(dst_ip, timeout);
+      }
+      else
+      {
+        return CServiceBroker::GetNetwork().PingHost(dst_ip, server.ping_port,
+                                                     static_cast<unsigned int>(timeout.count()),
+                                                     server.ping_mode & 1);
+      }
     }
     else // upnp mode
     {
@@ -398,7 +411,7 @@ public:
 
       if (host.empty())
       {
-        KODI::TIME::Sleep(std::chrono::milliseconds(timeOutMs));
+        KODI::TIME::Sleep(timeout);
 
         host = LookupUPnPHost(server.upnpUuid);
       }
@@ -516,7 +529,8 @@ bool CWakeOnAccess::WakeUpHost(const WakeUpEntry& server)
     }
   }
 
-  if (PingResponseWaiter::Ping(server, 500)) // quick ping with short timeout to not block too long
+  if (PingResponseWaiter::Ping(server,
+                               500ms)) // quick ping with short timeout to not block too long
   {
     CLog::Log(LOGINFO, "WakeOnAccess success exit, server already running");
     return true;
@@ -670,13 +684,6 @@ static void AddHostsFromVecSource(const std::vector<CMediaSource>& sources,
     AddHostsFromMediaSource(it, hosts);
 }
 
-static void AddHostsFromVecSource(const std::vector<CMediaSource>* sources,
-                                  std::vector<std::string>& hosts)
-{
-  if (sources)
-    AddHostsFromVecSource(*sources, hosts);
-}
-
 void CWakeOnAccess::QueueMACDiscoveryForAllRemotes()
 {
   std::vector<std::string> hosts;
@@ -684,11 +691,11 @@ void CWakeOnAccess::QueueMACDiscoveryForAllRemotes()
   // add media sources
   CMediaSourceSettings& ms = CMediaSourceSettings::GetInstance();
 
-  AddHostsFromVecSource(ms.GetSources("video"), hosts);
-  AddHostsFromVecSource(ms.GetSources("music"), hosts);
-  AddHostsFromVecSource(ms.GetSources("files"), hosts);
-  AddHostsFromVecSource(ms.GetSources("pictures"), hosts);
-  AddHostsFromVecSource(ms.GetSources("programs"), hosts);
+  AddHostsFromVecSource(ms.GetSources(MediaSection::VIDEO), hosts);
+  AddHostsFromVecSource(ms.GetSources(MediaSection::MUSIC), hosts);
+  AddHostsFromVecSource(ms.GetSources(MediaSection::FILES), hosts);
+  AddHostsFromVecSource(ms.GetSources(MediaSection::PICTURES), hosts);
+  AddHostsFromVecSource(ms.GetSources(MediaSection::PROGRAMS), hosts);
 
   const std::shared_ptr<CAdvancedSettings> advancedSettings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
 

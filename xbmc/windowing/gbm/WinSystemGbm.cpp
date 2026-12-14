@@ -21,6 +21,7 @@
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
 #include "settings/lib/Setting.h"
+#include "settings/lib/SettingsManager.h"
 #include "utils/DRMHelpers.h"
 #include "utils/DisplayInfo.h"
 #include "utils/HDRUtils.h"
@@ -68,6 +69,11 @@ using namespace std::chrono_literals;
 namespace
 {
 
+constexpr const char* BROADCAST_RGB = "Broadcast RGB";
+constexpr const char* BROADCAST_RGB_AUTOMATIC = "Automatic";
+constexpr const char* BROADCAST_RGB_FULL = "Full";
+constexpr const char* BROADCAST_RGB_LIMITED = "Limited 16:235";
+
 // These map to the definitions in the linux kernel
 // drivers/gpu/drm/drm_connector.c
 
@@ -91,6 +97,82 @@ constexpr auto ColorimetryMap = make_map<KODI::UTILS::Colorimetry, std::string_v
     {KODI::UTILS::Colorimetry::ST2113_RGB, "Default"},
     {KODI::UTILS::Colorimetry::ICTCP, "Default"},
 });
+
+// Builds the static HDR10/HLG metadata blob contents. Shared by SetHDR() and
+// RefreshHDRLightMetadata() so both always describe the stream identically.
+hdr_output_metadata BuildHDRMetadata(const VideoPicture& videoPicture, KODI::UTILS::Eotf eotf)
+{
+  hdr_output_metadata hdr_metadata = {};
+
+  hdr_metadata.metadata_type = KODI::UTILS::HDMI_STATIC_METADATA_TYPE1;
+  hdr_metadata.hdmi_metadata_type1.eotf = static_cast<uint8_t>(eotf);
+  hdr_metadata.hdmi_metadata_type1.metadata_type = KODI::UTILS::HDMI_STATIC_METADATA_TYPE1;
+
+  if (!hdr_metadata.hdmi_metadata_type1.eotf)
+    return hdr_metadata;
+
+  const AVMasteringDisplayMetadata* mdmd = KODI::UTILS::GetMasteringDisplayMetadata(videoPicture);
+  if (mdmd && mdmd->has_primaries)
+  {
+    // Convert to unsigned 16-bit values in units of 0.00002,
+    // where 0x0000 represents zero and 0xC350 represents 1.0000
+    for (int i = 0; i < 3; i++)
+    {
+      hdr_metadata.hdmi_metadata_type1.display_primaries[i].x =
+          std::round(av_q2d(mdmd->display_primaries[i][0]) * 50000.0);
+      hdr_metadata.hdmi_metadata_type1.display_primaries[i].y =
+          std::round(av_q2d(mdmd->display_primaries[i][1]) * 50000.0);
+
+      CLog::Log(LOGDEBUG, LOGVIDEO, "CWinSystemGbm::{} - display_primaries[{}].x: {}", __FUNCTION__,
+                i, hdr_metadata.hdmi_metadata_type1.display_primaries[i].x);
+      CLog::Log(LOGDEBUG, LOGVIDEO, "CWinSystemGbm::{} - display_primaries[{}].y: {}", __FUNCTION__,
+                i, hdr_metadata.hdmi_metadata_type1.display_primaries[i].y);
+    }
+    hdr_metadata.hdmi_metadata_type1.white_point.x =
+        std::round(av_q2d(mdmd->white_point[0]) * 50000.0);
+    hdr_metadata.hdmi_metadata_type1.white_point.y =
+        std::round(av_q2d(mdmd->white_point[1]) * 50000.0);
+
+    CLog::Log(LOGDEBUG, LOGVIDEO, "CWinSystemGbm::{} - white_point.x: {}", __FUNCTION__,
+              hdr_metadata.hdmi_metadata_type1.white_point.x);
+    CLog::Log(LOGDEBUG, LOGVIDEO, "CWinSystemGbm::{} - white_point.y: {}", __FUNCTION__,
+              hdr_metadata.hdmi_metadata_type1.white_point.y);
+  }
+  if (mdmd && mdmd->has_luminance)
+  {
+    // Convert to unsigned 16-bit value in units of 1 cd/m2,
+    // where 0x0001 represents 1 cd/m2 and 0xFFFF represents 65535 cd/m2
+    hdr_metadata.hdmi_metadata_type1.max_display_mastering_luminance =
+        std::round(av_q2d(mdmd->max_luminance));
+
+    // Convert to unsigned 16-bit value in units of 0.0001 cd/m2,
+    // where 0x0001 represents 0.0001 cd/m2 and 0xFFFF represents 6.5535 cd/m2
+    hdr_metadata.hdmi_metadata_type1.min_display_mastering_luminance =
+        std::round(av_q2d(mdmd->min_luminance) * 10000.0);
+
+    CLog::Log(LOGDEBUG, LOGVIDEO, "CWinSystemGbm::{} - max_display_mastering_luminance: {}",
+              __FUNCTION__, hdr_metadata.hdmi_metadata_type1.max_display_mastering_luminance);
+    CLog::Log(LOGDEBUG, LOGVIDEO, "CWinSystemGbm::{} - min_display_mastering_luminance: {}",
+              __FUNCTION__, hdr_metadata.hdmi_metadata_type1.min_display_mastering_luminance);
+  }
+
+  const AVContentLightMetadata* clmd = KODI::UTILS::GetContentLightMetadata(videoPicture);
+  if (clmd)
+  {
+    hdr_metadata.hdmi_metadata_type1.max_cll = clmd->MaxCLL;
+    hdr_metadata.hdmi_metadata_type1.max_fall = clmd->MaxFALL;
+
+    CLog::Log(LOGDEBUG, LOGVIDEO, "CWinSystemGbm::{} - max_cll: {}", __FUNCTION__,
+              hdr_metadata.hdmi_metadata_type1.max_cll);
+    CLog::Log(LOGDEBUG, LOGVIDEO, "CWinSystemGbm::{} - max_fall: {}", __FUNCTION__,
+              hdr_metadata.hdmi_metadata_type1.max_fall);
+  }
+
+  return hdr_metadata;
+}
+
+// How often a content type the kernel refuses is asked for again
+constexpr int MAX_CONTENT_TYPE_ATTEMPTS = 3;
 } // namespace
 
 CWinSystemGbm::CWinSystemGbm()
@@ -100,9 +182,18 @@ CWinSystemGbm::CWinSystemGbm()
 {
   m_dpms = std::make_shared<CGBMDPMSSupport>();
   m_libinput->Start();
+
+  // registered for the lifetime of the object: applying the setting cycles the window system,
+  // which would otherwise unregister the callback that is doing the applying
+  CServiceBroker::GetSettingsComponent()->GetSettings()->GetSettingsManager()->RegisterCallback(
+      this, {SETTING_VIDEOSCREEN_LIMITGUISIZE, SETTING_VIDEOSCREEN_COLORRANGE});
 }
 
-CWinSystemGbm::~CWinSystemGbm() = default;
+CWinSystemGbm::~CWinSystemGbm()
+{
+  CServiceBroker::GetSettingsComponent()->GetSettings()->GetSettingsManager()->UnregisterCallback(
+      this);
+}
 
 const std::string CWinSystemGbm::GetName()
 {
@@ -192,7 +283,16 @@ bool CWinSystemGbm::InitWindowSystem()
   if (!settings)
     return false;
 
-  auto setting = settings->GetSetting("videoscreen.limitguisize");
+  MigrateLimitedRangeSetting();
+  if (auto rangeSetting = settings->GetSetting(SETTING_VIDEOSCREEN_COLORRANGE))
+  {
+    m_colorRange = settings->GetInt(SETTING_VIDEOSCREEN_COLORRANGE);
+    rangeSetting->SetVisible(true);
+    if (auto legacySetting = settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE))
+      legacySetting->SetVisible(false);
+  }
+
+  auto setting = settings->GetSetting(SETTING_VIDEOSCREEN_LIMITGUISIZE);
   if (setting)
     setting->SetVisible(true);
 
@@ -205,6 +305,8 @@ bool CWinSystemGbm::InitWindowSystem()
 bool CWinSystemGbm::DestroyWindowSystem()
 {
   CLog::Log(LOGDEBUG, "CWinSystemGbm::{} - deinitialized DRM", __FUNCTION__);
+
+  ResetContentType();
 
   m_libinput.reset();
 
@@ -256,6 +358,175 @@ void CWinSystemGbm::UpdateResolutions()
   CDisplaySettings::GetInstance().UpdateCalibrations();
 }
 
+void CWinSystemGbm::OnSettingChanged(const std::shared_ptr<const CSetting>& setting)
+{
+  if (!setting)
+    return;
+
+  if (setting->GetId() == SETTING_VIDEOSCREEN_LIMITGUISIZE)
+  {
+    // post rather than call: this can run off the main thread (e.g. JSON-RPC), and it runs with
+    // the settings lock held, which applying the mode needs on the main thread to write back
+    // videoscreen.screenmode
+    CServiceBroker::GetAppMessenger()->PostMsg(TMSG_CALLBACK, -1, -1, &m_limitGuiSizeCallback);
+  }
+  else if (setting->GetId() == SETTING_VIDEOSCREEN_COLORRANGE)
+  {
+    m_colorRange = std::static_pointer_cast<const CSettingInt>(setting)->GetValue();
+
+    if (m_migratingColorRange)
+      return;
+
+    CServiceBroker::GetAppMessenger()->PostMsg(TMSG_CALLBACK, -1, -1, &m_colorRangeCallback);
+  }
+}
+
+void CWinSystemGbm::ApplyColorRangeSetting(void* userptr)
+{
+  static_cast<CWinSystemGbm*>(userptr)->ApplyBroadcastRange();
+}
+
+ColorRange CWinSystemGbm::GetColorRange() const
+{
+  const int value = m_colorRange;
+  if (value < static_cast<int>(ColorRange::AUTO) || value > static_cast<int>(ColorRange::LIMITED))
+    return ColorRange::AUTO;
+
+  return static_cast<ColorRange>(value);
+}
+
+void CWinSystemGbm::MigrateLimitedRangeSetting()
+{
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+
+  if (!settings->GetBool(CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE))
+    return;
+
+  const auto rangeSetting = settings->GetSetting(SETTING_VIDEOSCREEN_COLORRANGE);
+  if (!rangeSetting)
+    return;
+
+  // cleared either way, or choosing Auto later would be undone by the next start
+  if (rangeSetting->IsDefault())
+  {
+    CLog::LogF(LOGINFO, "migrating \"use limited colour range\" to the colour range setting");
+    m_migratingColorRange = true;
+    settings->SetInt(SETTING_VIDEOSCREEN_COLORRANGE, static_cast<int>(ColorRange::LIMITED));
+    m_migratingColorRange = false;
+  }
+
+  settings->SetBool(CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE, false);
+}
+
+void CWinSystemGbm::ApplyBroadcastRange(bool retry)
+{
+  if (!retry)
+    m_broadcastRangeRetries = 0;
+
+  auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
+  if (!drm)
+    return;
+
+  auto connector = drm->GetConnector();
+  if (!connector || !connector->SupportsProperty(BROADCAST_RGB))
+    return;
+
+  if (connector->IsPropertyImmutable(BROADCAST_RGB).value_or(false))
+    return;
+
+  const char* targetName = BROADCAST_RGB_AUTOMATIC;
+  switch (GetColorRange())
+  {
+    case ColorRange::FULL:
+      targetName = BROADCAST_RGB_FULL;
+      break;
+    case ColorRange::LIMITED:
+      targetName = BROADCAST_RGB_LIMITED;
+      break;
+    case ColorRange::AUTO:
+      break;
+  }
+
+  const auto target = connector->GetPropertyEnumValue(BROADCAST_RGB, targetName);
+  if (!target)
+    return;
+
+  // always queue it, to replace a pending value that is not committed yet
+  if (!drm->AddProperty(connector, BROADCAST_RGB, *target))
+    return;
+
+  m_broadcastRangeQueued = true;
+  m_broadcastRangeTarget = *target;
+
+  CLog::LogF(LOGDEBUG, "queued connector \"{}\" = \"{}\"", BROADCAST_RGB, targetName);
+
+  const auto current = connector->GetPropertyValue(BROADCAST_RGB);
+  if (!current || *current != *target)
+    drm->RequestModeset();
+}
+
+void CWinSystemGbm::RetryBroadcastRange()
+{
+  if (!m_broadcastRangeQueued)
+    return;
+
+  m_broadcastRangeQueued = false;
+
+  const CDRMConnector* connector = m_DRM ? m_DRM->GetConnector() : nullptr;
+  if (!connector || connector->GetPropertyValue(BROADCAST_RGB) == m_broadcastRangeTarget)
+    return;
+
+  // a rejected commit drops the queued property and the modeset request, so queue them again
+  if (m_broadcastRangeRetries++ >= 1)
+  {
+    CLog::LogF(LOGWARNING, "connector \"{}\" could not be committed", BROADCAST_RGB);
+    return;
+  }
+
+  ApplyBroadcastRange(true);
+}
+
+void CWinSystemGbm::UpdateDriverLimitedRange()
+{
+  bool limited = false;
+
+  if (const CDRMConnector* connector = m_DRM ? m_DRM->GetConnector() : nullptr)
+  {
+    const auto current = connector->GetPropertyValue(BROADCAST_RGB);
+    const auto limitedValue = connector->GetPropertyEnumValue(BROADCAST_RGB, BROADCAST_RGB_LIMITED);
+    limited = current && limitedValue && *current == *limitedValue;
+  }
+
+  m_driverLimitedRange = limited;
+}
+
+void CWinSystemGbm::ApplyLimitGuiSize(void* userptr)
+{
+  auto* winSystem = static_cast<CWinSystemGbm*>(userptr);
+
+  // the limit is applied as the mode list is built, so the list has to be rebuilt and the
+  // current mode re-applied for the GUI to be recreated at the new size
+  CDisplaySettings& displaySettings = CDisplaySettings::GetInstance();
+  const RESOLUTION_INFO desktop = displaySettings.GetResolutionInfo(RES_DESKTOP);
+  winSystem->UpdateResolutions();
+
+  // UpdateResolutions() makes the current mode the desktop mode, which during playback is the
+  // mode chosen for the video rather than the one to return to when it stops
+  for (size_t i = RES_CUSTOM; i < displaySettings.ResolutionInfoSize(); ++i)
+  {
+    const RESOLUTION_INFO& res = displaySettings.GetResolutionInfo(i);
+    if (res.iScreenWidth == desktop.iScreenWidth && res.iScreenHeight == desktop.iScreenHeight &&
+        res.fRefreshRate == desktop.fRefreshRate && res.dwFlags == desktop.dwFlags)
+    {
+      displaySettings.GetResolutionInfo(RES_DESKTOP) = res;
+      break;
+    }
+  }
+
+  CGraphicContext& gfx = winSystem->GetGfxContext();
+  gfx.SetVideoResolution(gfx.GetVideoResolution(), true);
+}
+
 bool CWinSystemGbm::ResizeWindow(int newWidth, int newHeight, int newLeft, int newTop)
 {
   return true;
@@ -271,6 +542,9 @@ bool CWinSystemGbm::SetFullScreen(bool fullScreen, RESOLUTION_INFO& res, bool bl
     CLog::Log(LOGERROR, "CWinSystemGbm::{} - failed to set DRM mode", __FUNCTION__);
     return false;
   }
+
+  // keeps the property in the commit of the modeset, and retries it after a rejected commit
+  ApplyBroadcastRange();
 
   struct gbm_bo* bo = nullptr;
 
@@ -319,19 +593,35 @@ void CWinSystemGbm::FlipPage(bool rendered, bool videoLayer, bool async)
     bo = m_GBM->GetDevice().GetSurface().LockFrontBuffer().Get();
   }
 
+  UpdateContentType();
+
   m_DRM->FlipPage(bo, rendered, videoLayer, async);
 
-  if (m_videoLayerBridge && !videoLayer)
+  UpdateDriverLimitedRange();
+  RetryBroadcastRange();
+
+  // !videoLayer alone cannot gate teardown: FlipPage also runs with videoLayer
+  // false during a mode switch or renderer swap. use_count reaches 1 only when
+  // CRendererDRMPRIME drops its bridge reference, which happens at video stop.
+  if (m_videoLayerBridge && !videoLayer && m_videoLayerBridge.use_count() == 1)
   {
     // delete video layer bridge when video layer no longer is active
     m_videoLayerBridge.reset();
+
+    //! @todo unify D2P and single-plane teardown behind one winsystem plane API
+    m_DRM->ReleaseVideoPlane();
+    auto* gui = m_DRM->GetGuiPlane();
+    m_DRM->FindGuiPlane(gui->GetFormat(), gui->GetModifier());
   }
 }
 
 bool CWinSystemGbm::UseLimitedColor()
 {
-  return CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
-      CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE);
+  // the driver converts while limited is committed, so don't compress a second time
+  if (m_driverLimitedRange)
+    return false;
+
+  return GetColorRange() == ColorRange::LIMITED;
 }
 
 bool CWinSystemGbm::Hide()
@@ -370,8 +660,31 @@ void CWinSystemGbm::OnLostDevice()
   m_dispReset = true;
 
   std::unique_lock lock(m_resourceSection);
-  for (auto resource : m_resources)
+  std::vector<IDispResource*> resources = m_resources;
+
+  for (auto resource : resources)
+  {
+    if (find(m_resources.begin(), m_resources.end(), resource) == m_resources.end())
+      continue;
+
     resource->OnLostDisplay();
+  }
+}
+
+void CWinSystemGbm::OnResetDisplay()
+{
+  CLog::Log(LOGDEBUG, "{} - notify display reset event", __FUNCTION__);
+
+  std::unique_lock lock(m_resourceSection);
+  std::vector<IDispResource*> resources = m_resources;
+
+  for (auto resource : resources)
+  {
+    if (find(m_resources.begin(), m_resources.end(), resource) == m_resources.end())
+      continue;
+
+    resource->OnResetDisplay();
+  }
 }
 
 std::unique_ptr<CVideoSync> CWinSystemGbm::GetVideoSync(CVideoReferenceClock* clock)
@@ -381,7 +694,13 @@ std::unique_ptr<CVideoSync> CWinSystemGbm::GetVideoSync(CVideoReferenceClock* cl
 
 std::vector<std::string> CWinSystemGbm::GetConnectedOutputs()
 {
-  return m_DRM->GetConnectedConnectorNames();
+  std::vector<std::string> outputs;
+  outputs.emplace_back(OUTPUT_NAME_DEFAULT);
+  for (const auto& name : m_DRM->GetConnectedConnectorNames())
+  {
+    outputs.emplace_back(name);
+  }
+  return outputs;
 }
 
 bool CWinSystemGbm::SetVideoOutput(const VideoPicture* videoPicture)
@@ -460,6 +779,62 @@ void CWinSystemGbm::SetColorimetry(const VideoPicture* videoPicture)
   }
 }
 
+void CWinSystemGbm::UpdateContentType()
+{
+  auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
+  CDRMConnector* connector = m_DRM->GetConnector();
+  if (!drm || !connector)
+    return;
+
+  // A display that is told a game is on screen can switch to its own game
+  // mode, which drops the picture processing that delays what it shows
+  const char* name = m_lowLatencyPresentation ? "Game" : "No Data";
+  const std::optional<uint64_t> contentType = connector->GetPropertyEnumValue("content type", name);
+  if (!contentType)
+    return;
+
+  // The connector holds what the last successful commit set, so a change the
+  // kernel refused is asked for again, a few times
+  if (connector->GetPropertyValue("content type") == contentType)
+  {
+    // An earlier request that never got committed mustn't undo this one
+    if (m_contentTypeRequested != contentType)
+      drm->AddProperty(connector, "content type", *contentType);
+    m_contentTypeRequested = contentType;
+    m_contentTypeAttempts = 0;
+    return;
+  }
+  if (contentType != m_contentTypeRequested)
+  {
+    m_contentTypeRequested = contentType;
+    m_contentTypeAttempts = 0;
+  }
+  if (m_contentTypeAttempts >= MAX_CONTENT_TYPE_ATTEMPTS)
+    return;
+
+  ++m_contentTypeAttempts;
+  CLog::LogF(LOGDEBUG, "setting connector content type to {}", name);
+  drm->AddProperty(connector, "content type", *contentType);
+  drm->RequestModeset();
+}
+
+void CWinSystemGbm::ResetContentType()
+{
+  auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
+  CDRMConnector* connector = drm ? drm->GetConnector() : nullptr;
+  if (!connector)
+    return;
+
+  // No frame follows to carry the change, and a display left in its game mode would stay in it
+  // for whatever uses it after Kodi
+  const std::optional<uint64_t> noData = connector->GetPropertyEnumValue("content type", "No Data");
+  if (!noData || connector->GetPropertyValue("content type") == noData)
+    return;
+
+  CLog::LogF(LOGDEBUG, "setting connector content type to No Data");
+  drm->CommitProperty(connector, "content type", *noData);
+}
+
 bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
 {
   auto settingsComponent = CServiceBroker::GetSettingsComponent();
@@ -489,7 +864,7 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
       drm->AddProperty(connector, "HDR_OUTPUT_METADATA", 0);
       drm->SetActive(true);
 
-      m_hdrBlob.Reset();
+      m_hdrBlob.reset();
     }
 
     m_eotf = KODI::UTILS::Eotf::TRADITIONAL_SDR;
@@ -510,82 +885,88 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
   if (connector->SupportsProperty("HDR_OUTPUT_METADATA") && m_info &&
       m_info->SupportsHDRStaticMetadataType1() && m_info->SupportsEOTF(eotf))
   {
-    hdr_output_metadata hdr_metadata = {};
+    // Requests that were queued earlier keep the previous blob alive until they are released
+    m_hdrBlob.reset();
 
-    hdr_metadata.metadata_type = KODI::UTILS::HDMI_STATIC_METADATA_TYPE1;
-    hdr_metadata.hdmi_metadata_type1.eotf = static_cast<uint8_t>(eotf);
-    hdr_metadata.hdmi_metadata_type1.metadata_type = KODI::UTILS::HDMI_STATIC_METADATA_TYPE1;
-
-    m_hdrBlob.Reset();
-
-    if (hdr_metadata.hdmi_metadata_type1.eotf)
+    if (static_cast<uint8_t>(eotf))
     {
-      const AVMasteringDisplayMetadata* mdmd =
-          KODI::UTILS::GetMasteringDisplayMetadata(*videoPicture);
-      if (mdmd && mdmd->has_primaries)
-      {
-        // Convert to unsigned 16-bit values in units of 0.00002,
-        // where 0x0000 represents zero and 0xC350 represents 1.0000
-        for (int i = 0; i < 3; i++)
-        {
-          hdr_metadata.hdmi_metadata_type1.display_primaries[i].x =
-              std::round(av_q2d(mdmd->display_primaries[i][0]) * 50000.0);
-          hdr_metadata.hdmi_metadata_type1.display_primaries[i].y =
-              std::round(av_q2d(mdmd->display_primaries[i][1]) * 50000.0);
-
-          CLog::Log(LOGDEBUG, LOGVIDEO, "CWinSystemGbm::{} - display_primaries[{}].x: {}",
-                    __FUNCTION__, i, hdr_metadata.hdmi_metadata_type1.display_primaries[i].x);
-          CLog::Log(LOGDEBUG, LOGVIDEO, "CWinSystemGbm::{} - display_primaries[{}].y: {}",
-                    __FUNCTION__, i, hdr_metadata.hdmi_metadata_type1.display_primaries[i].y);
-        }
-        hdr_metadata.hdmi_metadata_type1.white_point.x =
-            std::round(av_q2d(mdmd->white_point[0]) * 50000.0);
-        hdr_metadata.hdmi_metadata_type1.white_point.y =
-            std::round(av_q2d(mdmd->white_point[1]) * 50000.0);
-
-        CLog::Log(LOGDEBUG, LOGVIDEO, "CWinSystemGbm::{} - white_point.x: {}", __FUNCTION__,
-                  hdr_metadata.hdmi_metadata_type1.white_point.x);
-        CLog::Log(LOGDEBUG, LOGVIDEO, "CWinSystemGbm::{} - white_point.y: {}", __FUNCTION__,
-                  hdr_metadata.hdmi_metadata_type1.white_point.y);
-      }
-      if (mdmd && mdmd->has_luminance)
-      {
-        // Convert to unsigned 16-bit value in units of 1 cd/m2,
-        // where 0x0001 represents 1 cd/m2 and 0xFFFF represents 65535 cd/m2
-        hdr_metadata.hdmi_metadata_type1.max_display_mastering_luminance =
-            std::round(av_q2d(mdmd->max_luminance));
-
-        // Convert to unsigned 16-bit value in units of 0.0001 cd/m2,
-        // where 0x0001 represents 0.0001 cd/m2 and 0xFFFF represents 6.5535 cd/m2
-        hdr_metadata.hdmi_metadata_type1.min_display_mastering_luminance =
-            std::round(av_q2d(mdmd->min_luminance) * 10000.0);
-
-        CLog::Log(LOGDEBUG, LOGVIDEO, "CWinSystemGbm::{} - max_display_mastering_luminance: {}",
-                  __FUNCTION__, hdr_metadata.hdmi_metadata_type1.max_display_mastering_luminance);
-        CLog::Log(LOGDEBUG, LOGVIDEO, "CWinSystemGbm::{} - min_display_mastering_luminance: {}",
-                  __FUNCTION__, hdr_metadata.hdmi_metadata_type1.min_display_mastering_luminance);
-      }
-
-      const AVContentLightMetadata* clmd = KODI::UTILS::GetContentLightMetadata(*videoPicture);
-      if (clmd)
-      {
-        hdr_metadata.hdmi_metadata_type1.max_cll = clmd->MaxCLL;
-        hdr_metadata.hdmi_metadata_type1.max_fall = clmd->MaxFALL;
-
-        CLog::Log(LOGDEBUG, LOGVIDEO, "CWinSystemGbm::{} - max_cll: {}", __FUNCTION__,
-                  hdr_metadata.hdmi_metadata_type1.max_cll);
-        CLog::Log(LOGDEBUG, LOGVIDEO, "CWinSystemGbm::{} - max_fall: {}", __FUNCTION__,
-                  hdr_metadata.hdmi_metadata_type1.max_fall);
-      }
-
-      m_hdrBlob = CDRMPropertyBlob(drm->GetFileDescriptor(), &hdr_metadata, sizeof(hdr_metadata));
+      hdr_output_metadata hdr_metadata = BuildHDRMetadata(*videoPicture, eotf);
+      auto blob = std::make_shared<CDRMPropertyBlob>(drm->GetFileDescriptor(), &hdr_metadata,
+                                                     sizeof(hdr_metadata));
+      if (blob->IsValid())
+        m_hdrBlob = std::move(blob);
+      else
+        CLog::LogF(LOGERROR, "failed to create the HDR_OUTPUT_METADATA blob");
     }
 
-    drm->AddProperty(connector, "HDR_OUTPUT_METADATA", m_hdrBlob.Get());
+    if (m_hdrBlob)
+      drm->AddBlobProperty(connector, "HDR_OUTPUT_METADATA", m_hdrBlob);
+    else
+      drm->AddProperty(connector, "HDR_OUTPUT_METADATA", 0);
     drm->SetActive(true);
   }
 
-  return m_hdrBlob.IsValid();
+  return m_hdrBlob && m_hdrBlob->IsValid();
+}
+
+bool CWinSystemGbm::SupportsLiveHDRMetadata() const
+{
+  // HDR_OUTPUT_METADATA is only queued through the atomic API. Without a valid blob from
+  // SetHDR() a metadata change has to reconfigure, so that SetHDR() gets a chance to retry.
+  auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
+  if (!drm || !m_hdrBlob || !m_hdrBlob->IsValid())
+    return false;
+
+  auto connector = drm->GetConnector();
+  return connector && connector->SupportsProperty("HDR_OUTPUT_METADATA");
+}
+
+bool CWinSystemGbm::RefreshHDRLightMetadata(const VideoPicture* videoPicture)
+{
+  if (!videoPicture || !m_hdrBlob || !m_hdrBlob->IsValid())
+    return false;
+
+  auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
+  if (!drm)
+    return false;
+
+  auto connector = drm->GetConnector();
+  if (!connector || !connector->SupportsProperty("HDR_OUTPUT_METADATA"))
+    return false;
+
+  // keep the EOTF negotiated by SetHDR()
+  hdr_output_metadata hdr_metadata = BuildHDRMetadata(*videoPicture, m_eotf);
+  auto blob = std::make_shared<CDRMPropertyBlob>(drm->GetFileDescriptor(), &hdr_metadata,
+                                                 sizeof(hdr_metadata));
+  if (!blob->IsValid())
+    return false;
+
+  // Deliberately no drm->SetActive(): that forces a modeset (black screen). The property is
+  // queued and applied with the next ordinary page flip.
+  // The request takes shared ownership of the blob. The superseded blob stays alive for as long
+  // as a queued request, including the fallback request, still references its id.
+  if (!drm->AddBlobProperty(connector, "HDR_OUTPUT_METADATA", blob))
+    return false;
+
+  m_hdrBlob = std::move(blob);
+
+  CLog::LogF(LOGDEBUG,
+             "refreshed HDR metadata (max_cll: {}, max_fall: {}, max_lum: {} nits, "
+             "min_lum: {:.4f} nits, wp: {:.4f}/{:.4f}, "
+             "R: {:.4f}/{:.4f}, G: {:.4f}/{:.4f}, B: {:.4f}/{:.4f})",
+             hdr_metadata.hdmi_metadata_type1.max_cll, hdr_metadata.hdmi_metadata_type1.max_fall,
+             hdr_metadata.hdmi_metadata_type1.max_display_mastering_luminance,
+             hdr_metadata.hdmi_metadata_type1.min_display_mastering_luminance / 10000.0,
+             hdr_metadata.hdmi_metadata_type1.white_point.x / 50000.0,
+             hdr_metadata.hdmi_metadata_type1.white_point.y / 50000.0,
+             hdr_metadata.hdmi_metadata_type1.display_primaries[0].x / 50000.0,
+             hdr_metadata.hdmi_metadata_type1.display_primaries[0].y / 50000.0,
+             hdr_metadata.hdmi_metadata_type1.display_primaries[1].x / 50000.0,
+             hdr_metadata.hdmi_metadata_type1.display_primaries[1].y / 50000.0,
+             hdr_metadata.hdmi_metadata_type1.display_primaries[2].x / 50000.0,
+             hdr_metadata.hdmi_metadata_type1.display_primaries[2].y / 50000.0);
+
+  return true;
 }
 
 bool CWinSystemGbm::IsHDRDisplay()
@@ -614,6 +995,8 @@ CHDRCapabilities CWinSystemGbm::GetDisplayHDRCapabilities() const
 
   if (m_info->SupportsEOTF(UTILS::Eotf::HLG))
     caps.SetHLG();
+
+  caps.SetMaxLuminance(m_info->GetMaxLuminance());
 
   return caps;
 }

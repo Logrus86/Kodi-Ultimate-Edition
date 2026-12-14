@@ -47,6 +47,7 @@ public:
     m_eglContext.SetDamagedRegions(dirtyRegions);
   }
   int GetBufferAge() override { return m_eglContext.GetBufferAge(); }
+  int GetOutputBitDepth() const override { return m_eglContext.GetConfigAttrib(EGL_RED_SIZE); }
 
   bool BindTextureUploadContext() override;
   bool UnbindTextureUploadContext() override;
@@ -66,6 +67,10 @@ protected:
   virtual bool CreateContext() = 0;
 
   wayland::egl_window_t m_nativeWindow;
+
+private:
+  /// Number of consecutive eglSwapBuffers() failures, reset on success
+  unsigned int m_swapFailures{0};
 };
 
 }

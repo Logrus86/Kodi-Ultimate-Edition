@@ -13,7 +13,7 @@
 #include "GUIInfoManager.h"
 #include "GUIUserMessages.h"
 #include "MusicAlbumInfo.h"
-#include "MusicInfoScraper.h"
+#include "MusicArtistInfo.h"
 #include "NfoFile.h"
 #include "ServiceBroker.h"
 #include "TextureCache.h"
@@ -39,6 +39,7 @@
 #include "imagefiles/ImageFileURL.h"
 #include "interfaces/AnnouncementManager.h"
 #include "music/AudioType.h"
+#include "music/MusicDbPaths.h"
 #include "music/MusicFileItemClassify.h"
 #include "music/MusicLibraryQueue.h"
 #include "music/MusicThumbLoader.h"
@@ -51,9 +52,11 @@
 #include "settings/AdvancedSettings.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
+#include "utils/ArtTypes.h"
 #include "utils/Digest.h"
 #include "utils/FileExtensionProvider.h"
 #include "utils/FileUtils.h"
+#include "utils/ItemProperties.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
 #include "utils/Variant.h"
@@ -74,7 +77,6 @@ using KODI::UTILITY::CDigest;
 CMusicInfoScanner::CMusicInfoScanner()
 : m_fileCountReader(this, "MusicFileCounter")
 {
-  m_bStop = false;
   m_currentItem=0;
   m_itemCount=0;
   m_flags = 0;
@@ -84,8 +86,8 @@ CMusicInfoScanner::~CMusicInfoScanner() = default;
 
 void CMusicInfoScanner::Process()
 {
-  m_bStop = false;
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::AudioLibrary, "OnScanStarted");
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::AudioLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::ScanStarted{}});
   try
   {
     if (m_showDialog && !CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_MUSICLIBRARY_BACKGROUNDUPDATE))
@@ -100,7 +102,8 @@ void CMusicInfoScanner::Process()
     // check if we only need to perform a cleaning
     if (m_bClean && m_pathsToScan.empty())
     {
-      CMusicLibraryQueue::GetInstance().CleanLibrary(false);
+      if (!m_bStop)
+        CMusicLibraryQueue::GetInstance().CleanLibrary(false);
       m_handle = NULL;
       m_bRunning = false;
 
@@ -286,7 +289,8 @@ void CMusicInfoScanner::Process()
   CLog::Log(LOGDEBUG, "{} - Finished scan", __FUNCTION__);
 
   m_bRunning = false;
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::AudioLibrary, "OnScanFinished");
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::AudioLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::ScanFinished{}});
 
   // we need to clear the musicdb cache and update any active lists
   CUtil::DeleteMusicDatabaseDirectoryCache();
@@ -341,7 +345,7 @@ void CMusicInfoScanner::FetchAlbumInfo(const std::string& strDirectory,
   if (strDirectory.empty())
   {
     m_musicDatabase.Open();
-    m_musicDatabase.GetAlbumsNav("musicdb://albums/", items, SortDescription());
+    m_musicDatabase.GetAlbumsNav(MUSIC::DB_PATH::ALBUMS, items, SortDescription());
     m_musicDatabase.Close();
   }
   else
@@ -356,7 +360,7 @@ void CMusicInfoScanner::FetchAlbumInfo(const std::string& strDirectory,
       {
         //Add single album (id and path) as item to scan
         CFileItemPtr item(new CFileItem(strDirectory, false));
-        item->GetMusicInfoTag()->SetDatabaseId(params.GetAlbumId(), MediaTypeAlbum);
+        item->GetMusicInfoTag()->SetDatabaseId(params.GetAlbumId(), MEDIA::TYPE::ALBUM);
         items.Add(item);
       }
       else
@@ -405,7 +409,7 @@ void CMusicInfoScanner::FetchArtistInfo(const std::string& strDirectory,
     m_musicDatabase.Open();
     const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
     m_musicDatabase.GetArtistsNav(
-        "musicdb://artists/", items, SortDescription(),
+        MUSIC::DB_PATH::ARTISTS, items, SortDescription(),
         !settings->GetBool(CSettings::SETTING_MUSICLIBRARY_SHOWCOMPILATIONARTISTS), -1);
     m_musicDatabase.Close();
   }
@@ -421,7 +425,7 @@ void CMusicInfoScanner::FetchArtistInfo(const std::string& strDirectory,
       {
         //Add single artist (id and path) as item to scan
         CFileItemPtr item(new CFileItem(strDirectory, false));
-        item->GetMusicInfoTag()->SetDatabaseId(params.GetAlbumId(), MediaTypeArtist);
+        item->GetMusicInfoTag()->SetDatabaseId(params.GetArtistId(), MEDIA::TYPE::ARTIST);
         items.Add(item);
       }
       else
@@ -1132,10 +1136,10 @@ void CMusicInfoScanner::FindArtForAlbums(std::vector<CAlbum>& albums, const std:
      that case and set the IsHTTPDirectory property to enable scanning for art.
     */
     if (StringUtils::StartsWithNoCase(path, "http") && StringUtils::EndsWith(path, "/"))
-      album.SetProperty("IsHTTPDirectory", true);
+      album.SetProperty(ITEM::PROPERTY::IS_HTTP_DIRECTORY, true);
     albumArt = album.GetUserMusicThumb(true);
     if (!albumArt.empty())
-      albums[0].art["thumb"] = albumArt;
+      albums[0].art[ART::TYPE::THUMB] = albumArt;
   }
   for (auto& album : albums)
   {
@@ -1177,7 +1181,7 @@ void CMusicInfoScanner::FindArtForAlbums(std::vector<CAlbum>& albums, const std:
     }
 
     if (!albumArt.empty())
-      album.art["thumb"] = albumArt;
+      album.art[ART::TYPE::THUMB] = albumArt;
 
     if (singleArt)
     { //if singleArt then we can clear the artwork for all songs
@@ -1198,7 +1202,7 @@ void CMusicInfoScanner::FindArtForAlbums(std::vector<CAlbum>& albums, const std:
     // assign to folder thumb as well
     CFileItem albumItem(path, true);
     CMusicThumbLoader loader;
-    loader.SetCachedImage(albumItem, "thumb", albumArt);
+    loader.SetCachedImage(albumItem, ART::TYPE::THUMB, albumArt);
   }
 }
 
@@ -1318,6 +1322,7 @@ CInfoScanner::InfoRet CMusicInfoScanner::UpdateDatabaseAlbumInfo(
     bool bAllowSelection,
     CGUIDialogProgress* pDialog /* = NULL */)
 {
+  auto& localizeStrings{CServiceBroker::GetResourcesComponent().GetLocalizeStrings()};
   if (!scraper)
     return InfoRet::INFO_ERROR;
 
@@ -1337,18 +1342,14 @@ CInfoScanner::InfoRet CMusicInfoScanner::UpdateDatabaseAlbumInfo(
       if (pDialog && bAllowSelection)
       {
         std::string strTempAlbum(album.strAlbum);
-        if (!CGUIKeyboardFactory::ShowAndGetInput(
-                strTempAlbum,
-                CVariant{CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(16011)},
-                false))
+        if (!CGUIKeyboardFactory::ShowAndGetInput(strTempAlbum,
+                                                  CVariant{localizeStrings.Get(16011)}, false))
           albumDownloadStatus = InfoRet::CANCELLED;
         else
         {
           std::string strTempArtist(album.GetAlbumArtistString());
-          if (!CGUIKeyboardFactory::ShowAndGetInput(
-                  strTempArtist,
-                  CVariant{CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(16025)},
-                  false))
+          if (!CGUIKeyboardFactory::ShowAndGetInput(strTempArtist,
+                                                    CVariant{localizeStrings.Get(16025)}, false))
             albumDownloadStatus = InfoRet::CANCELLED;
           else
           {
@@ -1363,10 +1364,9 @@ CInfoScanner::InfoRet CMusicInfoScanner::UpdateDatabaseAlbumInfo(
         auto eventLog = CServiceBroker::GetEventLog();
         if (eventLog)
           eventLog->Add(EventPtr(new CMediaLibraryEvent(
-              MediaTypeAlbum, album.strPath, 24146,
-              StringUtils::Format(
-                  CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24147),
-                  MediaTypeAlbum, album.strAlbum),
+              MEDIA::TYPE::ALBUM, album.strPath, 24146,
+              StringUtils::Format(localizeStrings.Get(24147), MEDIA::NameOf(MEDIA::TYPE::ALBUM),
+                                  album.strAlbum),
               CScraperUrl::GetThumbUrl(album.thumbURL.GetFirstUrlByType()),
               CURL::GetRedacted(album.strPath), EventLevel::Warning)));
       }
@@ -1438,10 +1438,10 @@ CInfoScanner::InfoRet CMusicInfoScanner::UpdateDatabaseArtistInfo(
         auto eventLog = CServiceBroker::GetEventLog();
         if (eventLog)
           eventLog->Add(EventPtr(new CMediaLibraryEvent(
-              MediaTypeArtist, artist.strPath, 24146,
+              MEDIA::TYPE::ARTIST, artist.strPath, 24146,
               StringUtils::Format(
                   CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24147),
-                  MediaTypeArtist, artist.strArtist),
+                  MEDIA::NameOf(MEDIA::TYPE::ARTIST), artist.strArtist),
               CScraperUrl::GetThumbUrl(artist.thumbURL.GetFirstUrlByType()),
               CURL::GetRedacted(artist.strPath), EventLevel::Warning)));
       }
@@ -1503,10 +1503,8 @@ CInfoScanner::InfoRet CMusicInfoScanner::DownloadAlbumInfo(const CAlbum& album,
     m_handle->SetText(album.GetAlbumArtistString() + " - " + album.strAlbum);
   }
 
-  // clear our scraper cache
-  info->ClearCache();
-
-  CMusicInfoScraper scraper(info);
+  ADDON::ScraperPtr scraper{info};
+  std::vector<CMusicAlbumInfo> albums;
   bool bMusicBrainz = false;
   /*
   When the mbid is derived from tags scraping of album information is done directly
@@ -1521,8 +1519,7 @@ CInfoScanner::InfoRet CMusicInfoScanner::DownloadAlbumInfo(const CAlbum& album,
     if (ResolveMusicBrainz(album.strMusicBrainzAlbumID, info, musicBrainzURL))
     {
       CMusicAlbumInfo albumNfo("nfo", musicBrainzURL);
-      scraper.GetAlbums().clear();
-      scraper.GetAlbums().push_back(albumNfo);
+      albums.push_back(albumNfo);
       bMusicBrainz = true;
     }
   }
@@ -1560,42 +1557,19 @@ CInfoScanner::InfoRet CMusicInfoScanner::DownloadAlbumInfo(const CAlbum& album,
       ADDON::ScraperPtr nfoReaderScraper = nfoReader.GetScraperInfo();
       CLog::Log(LOGDEBUG, "-- nfo-scraper: {}", nfoReaderScraper->Name());
       CLog::Log(LOGDEBUG, "-- nfo url: {}", scrUrl.GetFirstThumbUrl());
-      scraper.SetScraperInfo(nfoReaderScraper);
-      scraper.GetAlbums().clear();
-      scraper.GetAlbums().push_back(albumNfo);
+      scraper = nfoReaderScraper;
+      albums.clear();
+      albums.push_back(albumNfo);
     }
     else if (result != InfoType::OVERRIDE)
       CLog::Log(LOGERROR, "Unable to find an url in nfo file: {}", strNfo);
   }
 
-  if (!scraper.CheckValidOrFallback(CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(CSettings::SETTING_MUSICLIBRARY_ALBUMSSCRAPER)))
-  { // the current scraper is invalid, as is the default - bail
-    CLog::Log(LOGERROR, "{} - current and default scrapers are invalid.  Pick another one",
-              __FUNCTION__);
-    return InfoRet::INFO_ERROR;
-  }
-
-  if (!scraper.GetAlbumCount())
+  if (albums.empty())
   {
-    scraper.FindAlbumInfo(album.strAlbum, album.GetAlbumArtistString());
-
-    while (!scraper.Completed())
-    {
-      if (m_bStop)
-      {
-        scraper.Cancel();
-        return InfoRet::CANCELLED;
-      }
-      ScannerWait(1);
-    }
-    /*
-    Finding album using xml scraper may request data from Musicbrainz.
-    MusicBrainz rate-limits queries to 1 per sec, once we hit the rate-limiter the server
-    returns 503 errors for all calls from that IP address.
-    To stay below the rate-limit threshold wait 1s before proceeding
-    */
-    if (!info->IsPython())
-      ScannerWait(1000);
+    albums = scraper->FindAlbum(album.strAlbum, album.GetAlbumArtistString());
+    if (m_bStop)
+      return InfoRet::CANCELLED;
   }
 
   CGUIDialogSelect *pDlg = NULL;
@@ -1603,11 +1577,11 @@ CInfoScanner::InfoRet CMusicInfoScanner::DownloadAlbumInfo(const CAlbum& album,
   if ((result == InfoType::NONE || result == InfoType::OVERRIDE) && !bMusicBrainz)
   {
     iSelectedAlbum = -1; // set negative so that we can detect a failure
-    if (scraper.Succeeded() && scraper.GetAlbumCount() >= 1)
+    if (!albums.empty())
     {
       double bestRelevance = 0;
       double minRelevance = static_cast<double>(THRESHOLD);
-      if (pDialog || scraper.GetAlbumCount() > 1) // score the matches
+      if (pDialog || albums.size() > 1) // score the matches
       {
         //show dialog with all albums found
         if (pDialog)
@@ -1621,9 +1595,9 @@ CInfoScanner::InfoRet CMusicInfoScanner::DownloadAlbumInfo(const CAlbum& album,
         }
 
         CFileItemList items;
-        for (int i = 0; i < scraper.GetAlbumCount(); ++i)
+        for (int i = 0; i < static_cast<int>(albums.size()); ++i)
         {
-          CMusicAlbumInfo& info = scraper.GetAlbum(i);
+          CMusicAlbumInfo& info = albums[i];
           double relevance = static_cast<double>(info.GetRelevance());
           if (relevance < 0)
             relevance = CUtil::AlbumRelevance(info.GetAlbum().strAlbum, album.strAlbum,
@@ -1645,17 +1619,17 @@ CInfoScanner::InfoRet CMusicInfoScanner::DownloadAlbumInfo(const CAlbum& album,
             item->SetLabel(strTemp);
 
             std::string strTemp2;
-            if (!scraper.GetAlbum(i).GetAlbum().strType.empty())
-              strTemp2 += scraper.GetAlbum(i).GetAlbum().strType;
-            if (!scraper.GetAlbum(i).GetAlbum().strReleaseDate.empty())
-              strTemp2 += " - " + scraper.GetAlbum(i).GetAlbum().strReleaseDate;
-            if (!scraper.GetAlbum(i).GetAlbum().strReleaseStatus.empty())
-              strTemp2 += " - " + scraper.GetAlbum(i).GetAlbum().strReleaseStatus;
-            if (!scraper.GetAlbum(i).GetAlbum().strLabel.empty())
-              strTemp2 += " - " + scraper.GetAlbum(i).GetAlbum().strLabel;
+            if (!info.GetAlbum().strType.empty())
+              strTemp2 += info.GetAlbum().strType;
+            if (!info.GetAlbum().strReleaseDate.empty())
+              strTemp2 += " - " + info.GetAlbum().strReleaseDate;
+            if (!info.GetAlbum().strReleaseStatus.empty())
+              strTemp2 += " - " + info.GetAlbum().strReleaseStatus;
+            if (!info.GetAlbum().strLabel.empty())
+              strTemp2 += " - " + info.GetAlbum().strLabel;
             item->SetLabel2(strTemp2);
 
-            item->SetArt(scraper.GetAlbum(i).GetAlbum().art);
+            item->SetArt(info.GetAlbum().art);
 
             items.Add(item);
           }
@@ -1709,7 +1683,7 @@ CInfoScanner::InfoRet CMusicInfoScanner::DownloadAlbumInfo(const CAlbum& album,
       }
       else
       {
-        CMusicAlbumInfo& info = scraper.GetAlbum(0);
+        CMusicAlbumInfo& info = albums[0];
         double relevance = static_cast<double>(info.GetRelevance());
         if (relevance < 0)
           relevance = CUtil::AlbumRelevance(info.GetAlbum().strAlbum,
@@ -1727,29 +1701,16 @@ CInfoScanner::InfoRet CMusicInfoScanner::DownloadAlbumInfo(const CAlbum& album,
       return InfoRet::NOT_FOUND;
   }
 
-  scraper.LoadAlbumInfo(iSelectedAlbum);
-  while (!scraper.Completed())
-  {
-    if (m_bStop)
-    {
-      scraper.Cancel();
-      return InfoRet::CANCELLED;
-    }
-    ScannerWait(1);
-  }
-  if (!scraper.Succeeded())
+  if (iSelectedAlbum < 0 || iSelectedAlbum >= static_cast<int>(albums.size()))
     return InfoRet::INFO_ERROR;
-  /*
-  Fetching album details using xml scraper may makes requests for data from Musicbrainz.
-  MusicBrainz rate-limits queries to 1 per sec, once we hit the rate-limiter the server
-  returns 503 errors for all calls from that IP address.
-  To stay below the rate-limit threshold wait 1s before proceeding incase next action is
-  to scrape another album or artist
-  */
-  if (!info->IsPython())
-    ScannerWait(1000);
-
-  albumInfo = scraper.GetAlbum(iSelectedAlbum);
+  CMusicAlbumInfo& selected = albums[iSelectedAlbum];
+  selected.GetAlbum().artistCredits.clear();
+  const bool loaded = selected.Load(scraper);
+  if (m_bStop)
+    return InfoRet::CANCELLED;
+  if (!loaded)
+    return InfoRet::INFO_ERROR;
+  albumInfo = selected;
 
   if (result == InfoType::COMBINED || result == InfoType::OVERRIDE)
     nfoReader.GetDetails(albumInfo.GetAlbum(), NULL, true);
@@ -1771,10 +1732,8 @@ CInfoScanner::InfoRet CMusicInfoScanner::DownloadArtistInfo(
     m_handle->SetText(artist.strArtist);
   }
 
-  // clear our scraper cache
-  info->ClearCache();
-
-  CMusicInfoScraper scraper(info);
+  ADDON::ScraperPtr scraper{info};
+  std::vector<CMusicArtistInfo> artists;
   bool bMusicBrainz = false;
   /*
   When the mbid is derived from tags scraping of artist information is done directly
@@ -1789,8 +1748,7 @@ CInfoScanner::InfoRet CMusicInfoScanner::DownloadArtistInfo(
     if (ResolveMusicBrainz(artist.strMusicBrainzArtistID, info, musicBrainzURL))
     {
       CMusicArtistInfo artistNfo("nfo", musicBrainzURL);
-      scraper.GetArtists().clear();
-      scraper.GetArtists().push_back(artistNfo);
+      artists.push_back(artistNfo);
       bMusicBrainz = true;
     }
   }
@@ -1850,43 +1808,27 @@ CInfoScanner::InfoRet CMusicInfoScanner::DownloadArtistInfo(
       ADDON::ScraperPtr nfoReaderScraper = nfoReader.GetScraperInfo();
       CLog::Log(LOGDEBUG, "-- nfo-scraper: {}", nfoReaderScraper->Name());
       CLog::Log(LOGDEBUG, "-- nfo url: {}", scrUrl.GetFirstThumbUrl());
-      scraper.SetScraperInfo(nfoReaderScraper);
-      scraper.GetArtists().push_back(artistNfo);
+      scraper = nfoReaderScraper;
+      artists.push_back(artistNfo);
     }
     else
       CLog::Log(LOGERROR, "Unable to find an url in nfo file: {}", strNfo);
   }
 
-  if (!scraper.GetArtistCount())
+  if (artists.empty())
   {
-    scraper.FindArtistInfo(artist.strArtist);
-
-    while (!scraper.Completed())
-    {
-      if (m_bStop)
-      {
-        scraper.Cancel();
-        return InfoRet::CANCELLED;
-      }
-      ScannerWait(1);
-    }
-    /*
-    Finding artist using xml scraper makes a request for data from Musicbrainz.
-    MusicBrainz rate-limits queries to 1 per sec, once we hit the rate-limiter
-    the server returns 503 errors for all calls from that IP address. To stay
-    below the rate-limit threshold wait 1s before proceeding
-    */
-    if (!info->IsPython())
-      ScannerWait(1000);
+    artists = scraper->FindArtist(artist.strArtist);
+    if (m_bStop)
+      return InfoRet::CANCELLED;
   }
 
   int iSelectedArtist = 0;
   if (result == InfoType::NONE && !bMusicBrainz)
   {
-    if (scraper.GetArtistCount() >= 1)
+    if (!artists.empty())
     {
       // now load the first match
-      if (pDialog && scraper.GetArtistCount() > 1)
+      if (pDialog && artists.size() > 1)
       {
         // if we found more then 1 album, let user choose one
         CGUIDialogSelect *pDlg = CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogSelect>(WINDOW_DIALOG_SELECT);
@@ -1897,18 +1839,22 @@ CInfoScanner::InfoRet CMusicInfoScanner::DownloadArtistInfo(
           pDlg->Reset();
           pDlg->EnableButton(true, 413); // manual
 
-          for (int i = 0; i < scraper.GetArtistCount(); ++i)
+          for (int i = 0; i < static_cast<int>(artists.size()); ++i)
           {
             // set the label to artist
-            CFileItem item(scraper.GetArtist(i).GetArtist());
-            std::string strTemp = scraper.GetArtist(i).GetArtist().strArtist;
-            if (!scraper.GetArtist(i).GetArtist().strBorn.empty())
-              strTemp += " ("+scraper.GetArtist(i).GetArtist().strBorn+")";
-            if (!scraper.GetArtist(i).GetArtist().strDisambiguation.empty())
-              strTemp += " - " + scraper.GetArtist(i).GetArtist().strDisambiguation;
-            if (!scraper.GetArtist(i).GetArtist().genre.empty())
+            const CArtist& found = artists[i].GetArtist();
+            CFileItem item(found);
+            std::string strTemp = found.strArtist;
+            if (!found.strBorn.empty())
+              strTemp += " (" + found.strBorn + ")";
+            if (!found.strDisambiguation.empty())
+              strTemp += " - " + found.strDisambiguation;
+            if (!found.genre.empty())
             {
-              std::string genres = StringUtils::Join(scraper.GetArtist(i).GetArtist().genre, CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_musicItemSeparator);
+              std::string genres =
+                  StringUtils::Join(found.genre, CServiceBroker::GetSettingsComponent()
+                                                     ->GetAdvancedSettings()
+                                                     ->m_musicItemSeparator);
               if (!genres.empty())
                 strTemp = StringUtils::Format("[{}] {}", genres, strTemp);
             }
@@ -1951,31 +1897,17 @@ CInfoScanner::InfoRet CMusicInfoScanner::DownloadArtistInfo(
     else
       return InfoRet::NOT_FOUND;
   }
-  /*
-  Fetching artist details using xml scraper makes requests for data from Musicbrainz.
-  MusicBrainz rate-limits queries to 1 per sec, once we hit the rate-limiter the server
-  returns 503 errors for all calls from that IP address.
-  To stay below the rate-limit threshold wait 1s before proceeding incase next action is
-  to scrape another album or artist
-  */
-  if (!info->IsPython())
-    ScannerWait(1000);
-
-  scraper.LoadArtistInfo(iSelectedArtist, artist.strArtist);
-  while (!scraper.Completed())
-  {
-    if (m_bStop)
-    {
-      scraper.Cancel();
-      return InfoRet::CANCELLED;
-    }
-    ScannerWait(1);
-  }
-
-  if (!scraper.Succeeded())
+  if (iSelectedArtist < 0 || iSelectedArtist >= static_cast<int>(artists.size()))
+    return InfoRet::INFO_ERROR;
+  CMusicArtistInfo& selected = artists[iSelectedArtist];
+  selected.GetArtist().strArtist.clear();
+  const bool loaded = selected.Load(scraper);
+  if (m_bStop)
+    return InfoRet::CANCELLED;
+  if (!loaded)
     return InfoRet::INFO_ERROR;
 
-  artistInfo = scraper.GetArtist(iSelectedArtist);
+  artistInfo = selected;
 
   if (result == InfoType::COMBINED)
     nfoReader.GetDetails(artistInfo.GetArtist(), NULL, true);
@@ -1989,15 +1921,7 @@ bool CMusicInfoScanner::ResolveMusicBrainz(const std::string &strMusicBrainzID, 
   // Get a scraper that can resolve it to a MusicBrainz URL & force our
   // search directly to the specific album.
   bool bMusicBrainz = false;
-  try
-  {
-    musicBrainzURL = preferredScraper->ResolveIDToUrl(strMusicBrainzID);
-  }
-  catch (const ADDON::CScraperError &sce)
-  {
-    if (sce.FAborted())
-      return false;
-  }
+  musicBrainzURL = preferredScraper->ResolveIDToUrl(strMusicBrainzID);
 
   if (musicBrainzURL.HasUrls())
   {
@@ -2009,30 +1933,19 @@ bool CMusicInfoScanner::ResolveMusicBrainz(const std::string &strMusicBrainzID, 
   return bMusicBrainz;
 }
 
-void CMusicInfoScanner::ScannerWait(unsigned int milliseconds)
-{
-  if (milliseconds > 10)
-  {
-    CEvent m_StopEvent;
-    m_StopEvent.Wait(std::chrono::milliseconds(milliseconds));
-  }
-  else
-    std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
-}
-
 bool CMusicInfoScanner::AddArtistArtwork(CArtist& artist, const std::string& artfolder)
 {
   if (!artist.thumbURL.HasUrls() && artfolder.empty())
     return false; // No local or scraped possible art to process
 
   if (artist.art.empty())
-    m_musicDatabase.GetArtForItem(artist.idArtist, MediaTypeArtist, artist.art);
+    m_musicDatabase.GetArtForItem(artist.idArtist, MEDIA::TYPE::ARTIST, artist.art);
 
   std::map<std::string, std::string> addedart;
   std::string strArt;
 
   // Handle thumb separately, can be from multiple configurable file names
-  if (!artist.art.contains("thumb"))
+  if (!artist.art.contains(ART::TYPE::THUMB))
   {
     if (!artfolder.empty())
     { // Local music thumbnail images named by "musiclibrary.musicthumbs"
@@ -2040,16 +1953,16 @@ bool CMusicInfoScanner::AddArtistArtwork(CArtist& artist, const std::string& art
       strArt = item.GetUserMusicThumb(true);
     }
     if (strArt.empty())
-      strArt = CScraperUrl::GetThumbUrl(artist.thumbURL.GetFirstUrlByType("thumb"));
+      strArt = CScraperUrl::GetThumbUrl(artist.thumbURL.GetFirstUrlByType(ART::TYPE::THUMB));
     if (!strArt.empty())
-      addedart.insert(std::make_pair("thumb", strArt));
+      addedart.insert(std::make_pair(ART::TYPE::THUMB, strArt));
   }
 
   // Process additional art types in artist folder
-  AddLocalArtwork(addedart, MediaTypeArtist, artist.strArtist, artfolder);
+  AddLocalArtwork(addedart, MEDIA::TYPE::ARTIST, artist.strArtist, artfolder);
 
   // Process remote artist art filling gaps with first of scraped art URLs
-  AddRemoteArtwork(addedart, MediaTypeArtist, artist.thumbURL);
+  AddRemoteArtwork(addedart, MEDIA::TYPE::ARTIST, artist.thumbURL);
 
   int iArtLevel = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
       CSettings::SETTING_MUSICLIBRARY_ARTWORKLEVEL);
@@ -2058,12 +1971,12 @@ bool CMusicInfoScanner::AddArtistArtwork(CArtist& artist, const std::string& art
   {
     // Cache thumb, fanart and other whitelisted artwork immediately
     // (other art types will be cached when first displayed)
-    if (iArtLevel != CSettings::MUSICLIBRARY_ARTWORK_LEVEL_ALL || it.first == "thumb" ||
-        it.first == "fanart")
+    if (iArtLevel != CSettings::MUSICLIBRARY_ARTWORK_LEVEL_ALL || it.first == ART::TYPE::THUMB ||
+        it.first == ART::TYPE::FANART)
       CServiceBroker::GetTextureCache()->BackgroundCacheImage(it.second);
     auto ret = artist.art.insert(it);
     if (ret.second)
-      m_musicDatabase.SetArtForItem(artist.idArtist, MediaTypeArtist, it.first, it.second);
+      m_musicDatabase.SetArtForItem(artist.idArtist, MEDIA::TYPE::ARTIST, it.first, it.second);
   }
   return !addedart.empty();
 }
@@ -2087,8 +2000,8 @@ bool CMusicInfoScanner::AddAlbumArtwork(CAlbum& album)
     return false; // No local or scraped possible art to process
 
   if (album.art.empty())
-    m_musicDatabase.GetArtForItem(album.idAlbum, MediaTypeAlbum, album.art);
-  auto thumb = album.art.find("thumb"); // Find "thumb", may want to replace it
+    m_musicDatabase.GetArtForItem(album.idAlbum, MEDIA::TYPE::ALBUM, album.art);
+  auto thumb = album.art.find(ART::TYPE::THUMB); // Find "thumb", may want to replace it
 
   bool replaceThumb = paths.size() > 1;
   if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
@@ -2114,16 +2027,16 @@ bool CMusicInfoScanner::AddAlbumArtwork(CAlbum& album)
       strArt = item.GetUserMusicThumb(true);
     }
     if (strArt.empty())
-      strArt = CScraperUrl::GetThumbUrl(album.thumbURL.GetFirstUrlByType("thumb"));
+      strArt = CScraperUrl::GetThumbUrl(album.thumbURL.GetFirstUrlByType(ART::TYPE::THUMB));
     if (!strArt.empty())
     {
       if (thumb != album.art.end())
         album.art.erase(thumb);
-      addedart.insert(std::make_pair("thumb", strArt));
+      addedart.insert(std::make_pair(ART::TYPE::THUMB, strArt));
     }
   }
   // Process additional art types in album folder
-  AddLocalArtwork(addedart, MediaTypeAlbum, album.strAlbum, album.strPath);
+  AddLocalArtwork(addedart, MEDIA::TYPE::ALBUM, album.strAlbum, album.strPath);
 
   // Fetch local art from disc subfolders
   if (paths.size() > 1)
@@ -2141,8 +2054,8 @@ bool CMusicInfoScanner::AddAlbumArtwork(CAlbum& album)
         // Handle thumbs separately. Get thumb for path from textures db cached during scan
         // (could be embedded or local file from multiple configurable file names)
         CFileItem item(pathpair.first.c_str(), true);
-        std::string strArtType = StringUtils::Format("{}{}", "thumb", discnum);
-        strArt = loader.GetCachedImage(item, "thumb");
+        std::string strArtType = StringUtils::Format("{}{}", ART::TYPE::THUMB, discnum);
+        strArt = loader.GetCachedImage(item, ART::TYPE::THUMB);
         if (strArt.empty())
           strArt = CScraperUrl::GetThumbUrl(album.thumbURL.GetFirstUrlByType(strArtType));
         if (!strArt.empty())
@@ -2157,22 +2070,23 @@ bool CMusicInfoScanner::AddAlbumArtwork(CAlbum& album)
         }
       }
       // Process additional art types in disc subfolder
-      AddLocalArtwork(addedart, MediaTypeAlbum, album.strAlbum, pathpair.first, discnum);
+      AddLocalArtwork(addedart, MEDIA::TYPE::ALBUM, album.strAlbum, pathpair.first, discnum);
     }
     // Finally if we still don't have album thumb then use the art from the
     // first disc in the set with a thumb
-    if (!firstDiscThumb.empty() && !album.art.contains("thumb"))
+    if (!firstDiscThumb.empty() && !album.art.contains(ART::TYPE::THUMB))
     {
-      m_musicDatabase.SetArtForItem(album.idAlbum, MediaTypeAlbum, "thumb", firstDiscThumb);
+      m_musicDatabase.SetArtForItem(album.idAlbum, MEDIA::TYPE::ALBUM, ART::TYPE::THUMB,
+                                    firstDiscThumb);
       // Assign art as folder thumb (in textures db) as well
 
       CFileItem albumItem(album.strPath, true);
-      loader.SetCachedImage(albumItem, "thumb", firstDiscThumb);
+      loader.SetCachedImage(albumItem, ART::TYPE::THUMB, firstDiscThumb);
     }
   }
 
   // Process remote album art filling gaps with first of scraped art URLs
-  AddRemoteArtwork(addedart, MediaTypeAlbum, album.thumbURL);
+  AddRemoteArtwork(addedart, MEDIA::TYPE::ALBUM, album.thumbURL);
 
   int iArtLevel = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
       CSettings::SETTING_MUSICLIBRARY_ARTWORKLEVEL);
@@ -2180,30 +2094,30 @@ bool CMusicInfoScanner::AddAlbumArtwork(CAlbum& album)
   {
     // Cache thumb, fanart and whitelisted artwork immediately
     // (other art types will be cached when first displayed)
-    if (iArtLevel != CSettings::MUSICLIBRARY_ARTWORK_LEVEL_ALL || it.first == "thumb" ||
-        it.first == "fanart")
+    if (iArtLevel != CSettings::MUSICLIBRARY_ARTWORK_LEVEL_ALL || it.first == ART::TYPE::THUMB ||
+        it.first == ART::TYPE::FANART)
       CServiceBroker::GetTextureCache()->BackgroundCacheImage(it.second);
 
     auto ret = album.art.insert(it);
     if (ret.second)
-      m_musicDatabase.SetArtForItem(album.idAlbum, MediaTypeAlbum, it.first, it.second);
+      m_musicDatabase.SetArtForItem(album.idAlbum, MEDIA::TYPE::ALBUM, it.first, it.second);
   }
   return !addedart.empty();
 }
 
-std::vector<CVariant> CMusicInfoScanner::GetArtWhitelist(const MediaType& mediaType, int iArtLevel)
+std::vector<CVariant> CMusicInfoScanner::GetArtWhitelist(MEDIA::TYPE mediaType, int iArtLevel)
 {
   std::vector<CVariant> whitelistarttypes;
   if (iArtLevel == CSettings::MUSICLIBRARY_ARTWORK_LEVEL_BASIC)
   {
     // Basic artist artwork = thumb + fanart (but not "family" fanart1, fanart2 etc.)
     // Basic album artwork = thumb only, thumb handled separately not in whitelist
-    if (mediaType == MediaTypeArtist)
-      whitelistarttypes.emplace_back("fanart");
+    if (mediaType == MEDIA::TYPE::ARTIST)
+      whitelistarttypes.emplace_back(ART::TYPE::FANART);
   }
   else
   {
-    if (mediaType == MediaTypeArtist)
+    if (mediaType == MEDIA::TYPE::ARTIST)
       whitelistarttypes = CServiceBroker::GetSettingsComponent()->GetSettings()->GetList(
           CSettings::SETTING_MUSICLIBRARY_ARTISTART_WHITELIST);
     else
@@ -2215,7 +2129,7 @@ std::vector<CVariant> CMusicInfoScanner::GetArtWhitelist(const MediaType& mediaT
 }
 
 bool CMusicInfoScanner::AddLocalArtwork(std::map<std::string, std::string>& art,
-                                        const std::string& mediaType,
+                                        MEDIA::TYPE mediaType,
                                         const std::string& mediaName,
                                         const std::string& artfolder,
                                         int discnum)
@@ -2299,7 +2213,7 @@ bool CMusicInfoScanner::AddLocalArtwork(std::map<std::string, std::string>& art,
         // Catch any variants of music thumbs e.g. folder2.jpg as "thumb2"
         // Used for disc sets when files all in one album folder
         if (std::find(thumbs.begin(), thumbs.end(), strFamily + strExt) != thumbs.end())
-          strCandidate = "thumb" + strDigits;
+          strCandidate = ART::TYPE::THUMB + strDigits;
       }
       else if (discnum > 0)
         // Append disc number when candidate art type (and file) not have it
@@ -2314,7 +2228,7 @@ bool CMusicInfoScanner::AddLocalArtwork(std::map<std::string, std::string>& art,
 }
 
 bool CMusicInfoScanner::AddRemoteArtwork(std::map<std::string, std::string>& art,
-                                         const std::string& mediaType,
+                                         MEDIA::TYPE mediaType,
                                          const CScraperUrl& thumbURL)
 {
   int iArtLevel = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
@@ -2337,7 +2251,7 @@ bool CMusicInfoScanner::AddRemoteArtwork(std::map<std::string, std::string>& art
     // Art type is encoded into the scraper XML held in thumbURL as optional "aspect=" field.
     // Those URL without aspect are also returned for all other type values.
     // Loop through all the first URLS of each type except "thumb" and add if art missing
-    if (url.m_aspect.empty() || url.m_aspect == "thumb")
+    if (url.m_aspect.empty() || url.m_aspect == ART::TYPE::THUMB)
       continue;
     if (!bUseAll)
     { // Check whitelist for art type family e.g. "discart" for aspect="discart2"

@@ -10,6 +10,7 @@
 
 #include "FileItem.h"
 #include "FileItemList.h"
+#include "utils/ItemProperties.h"
 #include "video/VideoDatabase.h"
 
 using namespace XFILE::VIDEODATABASEDIRECTORY;
@@ -27,10 +28,10 @@ bool CDirectoryNodeRecentlyAddedMovies::GetContent(CFileItemList& items) const
   if (!videodatabase.Open())
     return false;
 
-  int details = items.HasProperty("set_videodb_details")
-                    ? items.GetProperty("set_videodb_details").asInteger32()
-                    : VideoDbDetailsNone;
-  bool bSuccess = videodatabase.GetRecentlyAddedMoviesNav(BuildPath(), items, 0, details);
+  const int details =
+      items.GetProperty(KODI::ITEM::PROPERTY::SET_VIDEODB_DETAILS).asInteger32(VideoDbDetailsNone);
+  bool bSuccess =
+      videodatabase.GetRecentlyAdded(KODI::MEDIA::TYPE::MOVIE, items, 0, details, BuildPath());
 
   videodatabase.Close();
 

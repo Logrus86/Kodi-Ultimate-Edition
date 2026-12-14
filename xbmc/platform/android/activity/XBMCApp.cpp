@@ -194,53 +194,42 @@ CXBMCApp::~CXBMCApp()
 {
 }
 
-void CXBMCApp::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
-                        const std::string& sender,
-                        const std::string& message,
-                        const CVariant& data)
+void CXBMCApp::OnInputEvent(const ANNOUNCEMENT::InputEvent& event)
 {
-  if (sender != CAnnouncementManager::ANNOUNCEMENT_SENDER)
-    return;
+  CAndroidKey::SetHandleSearchKeys(
+      std::holds_alternative<ANNOUNCEMENT::EVENT::INPUT::Requested>(event));
+}
 
-  if (flag & Input)
+void CXBMCApp::OnPlayerEvent(const ANNOUNCEMENT::PlayerEvent& event)
+{
+  namespace PLAYER = ANNOUNCEMENT::EVENT::PLAYER;
+  if (std::holds_alternative<PLAYER::Play>(event) || std::holds_alternative<PLAYER::Resume>(event))
+    OnPlayBackStarted();
+  else if (std::holds_alternative<PLAYER::Pause>(event))
+    OnPlayBackPaused();
+  else if (std::holds_alternative<PLAYER::Stop>(event))
+    OnPlayBackStopped();
+  else if (std::holds_alternative<PLAYER::Seek>(event))
   {
-    if (message == "OnInputRequested")
-      CAndroidKey::SetHandleSearchKeys(true);
-    else if (message == "OnInputFinished")
-      CAndroidKey::SetHandleSearchKeys(false);
+    m_mediaSessionUpdated = false;
+    UpdateSessionState();
   }
-  else if (flag & Player)
+  else if (std::holds_alternative<PLAYER::SpeedChanged>(event))
   {
-    if (message == "OnPlay" || message == "OnResume")
-      OnPlayBackStarted();
-    else if (message == "OnPause")
-      OnPlayBackPaused();
-    else if (message == "OnStop")
-      OnPlayBackStopped();
-    else if (message == "OnSeek")
-    {
-      m_mediaSessionUpdated = false;
-      UpdateSessionState();
-    }
-    else if (message == "OnSpeedChanged")
-    {
-      m_mediaSessionUpdated = false;
-      UpdateSessionState();
-    }
-    else if (message == "OnAVStart")
-    {
-      m_mediaSessionUpdated = false;
-      UpdateSessionState();
-    }
+    m_mediaSessionUpdated = false;
+    UpdateSessionState();
   }
-  else if (flag & Info)
+  else if (std::holds_alternative<PLAYER::AVStart>(event))
   {
-    if (message == "OnChanged")
-    {
-      m_mediaSessionUpdated = false;
-      UpdateSessionMetadata();
-    }
+    m_mediaSessionUpdated = false;
+    UpdateSessionState();
   }
+}
+
+void CXBMCApp::OnInfoEvent(const ANNOUNCEMENT::InfoEvent&)
+{
+  m_mediaSessionUpdated = false;
+  UpdateSessionMetadata();
 }
 
 void CXBMCApp::onStart()
@@ -335,18 +324,21 @@ void CXBMCApp::onResume()
     m_applications.clear();
   }
 
-  const auto& components = CServiceBroker::GetAppComponents();
-  const auto appPlayer = components.GetComponent<CApplicationPlayer>();
-  if (m_bResumePlayback && appPlayer->IsPlaying())
-  {
-    if (appPlayer->HasVideo())
-    {
-      if (appPlayer->IsPaused())
-        CServiceBroker::GetAppMessenger()->SendMsg(
-            TMSG_GUI_ACTION, WINDOW_INVALID, -1,
-            static_cast<void*>(new CAction(ACTION_PLAYER_PLAY)));
-    }
-  }
+  static KODI::MESSAGING::ThreadMessageCallback resumePlayback{
+      [](void*)
+      {
+        auto& app = CXBMCApp::Get();
+        const bool resume = app.m_bResumePlayback;
+        app.m_bResumePlayback = false;
+
+        const auto& components = CServiceBroker::GetAppComponents();
+        const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+        if (resume && appPlayer->IsPlaying() && appPlayer->HasVideo())
+          CServiceBroker::GetAppMessenger()->SendMsg(TMSG_MEDIA_UNPAUSE);
+      },
+      nullptr};
+  if (messenger)
+    messenger->PostMsg(TMSG_CALLBACK, -1, -1, &resumePlayback);
 
   // Re-request Visible Behind
   if ((m_playback_state & PLAYBACK_STATE_PLAYING) && (m_playback_state & PLAYBACK_STATE_VIDEO))
@@ -356,21 +348,24 @@ void CXBMCApp::onResume()
 void CXBMCApp::onPause()
 {
   android_printf("CXBMCApp::%s", __FUNCTION__);
-  m_bResumePlayback = false;
-
-  const auto& components = CServiceBroker::GetAppComponents();
-  const auto appPlayer = components.GetComponent<CApplicationPlayer>();
-  if (appPlayer->IsPlaying())
+  if (!m_hasReqVisible)
   {
-    if (appPlayer->HasVideo())
-    {
-      if (!appPlayer->IsPaused() && !m_hasReqVisible)
-      {
-        CServiceBroker::GetAppMessenger()->SendMsg(TMSG_GUI_ACTION, WINDOW_INVALID, -1,
-                                                   static_cast<void*>(new CAction(ACTION_PAUSE)));
-        m_bResumePlayback = true;
-      }
-    }
+    // Decide resume ownership in queue order, including pending resume requests.
+    static KODI::MESSAGING::ThreadMessageCallback pausePlayback{
+        [](void*)
+        {
+          const auto& components = CServiceBroker::GetAppComponents();
+          const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+          if (appPlayer->IsPlaying() && appPlayer->HasVideo() && !appPlayer->IsPaused())
+          {
+            CXBMCApp::Get().m_bResumePlayback = true;
+            CServiceBroker::GetAppMessenger()->SendMsg(TMSG_MEDIA_PAUSE_IF_PLAYING);
+          }
+        },
+        nullptr};
+    const auto messenger = CServiceBroker::GetAppMessenger();
+    if (messenger)
+      messenger->PostMsg(TMSG_CALLBACK, -1, -1, &pausePlayback);
   }
 
   if (m_hasReqVisible)
@@ -396,8 +391,7 @@ void CXBMCApp::onStop()
       CServiceBroker::GetAppMessenger()->SendMsg(TMSG_GUI_ACTION, WINDOW_INVALID, -1,
                                                  static_cast<void*>(new CAction(ACTION_STOP)));
     else if (m_playback_state & PLAYBACK_STATE_VIDEO)
-      CServiceBroker::GetAppMessenger()->SendMsg(TMSG_GUI_ACTION, WINDOW_INVALID, -1,
-                                                 static_cast<void*>(new CAction(ACTION_PAUSE)));
+      CServiceBroker::GetAppMessenger()->PostMsg(TMSG_MEDIA_PAUSE_IF_PLAYING);
   }
 }
 
@@ -1199,7 +1193,9 @@ void CXBMCApp::onReceive(CJNIIntent intent)
 
   // Most actions can be processed only after the app is fully initialized,
   // but some actions should be processed even during initialization phase.
-  if (!g_application.IsInitialized() && action != CJNIAudioManager::ACTION_HDMI_AUDIO_PLUG)
+  // The battery's state arrives once, as the sticky broadcast at registration.
+  if (!g_application.IsInitialized() && action != CJNIAudioManager::ACTION_HDMI_AUDIO_PLUG &&
+      action != CJNIIntent::ACTION_BATTERY_CHANGED)
   {
     android_printf("CXBMCApp::onReceive - ignoring action %s during app initialization phase",
                    action.c_str());
@@ -1207,7 +1203,11 @@ void CXBMCApp::onReceive(CJNIIntent intent)
   }
 
   if (action == CJNIIntent::ACTION_BATTERY_CHANGED)
-    m_batteryLevel = intent.getIntExtra("level", -1);
+  {
+    // BatteryManager.EXTRA_PRESENT
+    const bool present = intent.getBooleanExtra("present", true);
+    m_batteryLevel = present ? intent.getIntExtra("level", -1) : -1;
+  }
   else if (action == CJNIIntent::ACTION_DREAMING_STOPPED)
   {
     if (HasFocus())
@@ -1476,8 +1476,7 @@ void CXBMCApp::onVisibleBehindCanceled()
       CServiceBroker::GetAppMessenger()->PostMsg(TMSG_GUI_ACTION, WINDOW_INVALID, -1,
                                                  static_cast<void*>(new CAction(ACTION_STOP)));
     else if (m_playback_state & PLAYBACK_STATE_VIDEO)
-      CServiceBroker::GetAppMessenger()->PostMsg(TMSG_GUI_ACTION, WINDOW_INVALID, -1,
-                                                 static_cast<void*>(new CAction(ACTION_PAUSE)));
+      CServiceBroker::GetAppMessenger()->PostMsg(TMSG_MEDIA_PAUSE_IF_PLAYING);
   }
 }
 
@@ -1499,8 +1498,7 @@ void CXBMCApp::onAudioFocusChange(int focusChange)
         CServiceBroker::GetAppMessenger()->SendMsg(TMSG_GUI_ACTION, WINDOW_INVALID, -1,
                                                    static_cast<void*>(new CAction(ACTION_STOP)));
       else
-        CServiceBroker::GetAppMessenger()->SendMsg(TMSG_GUI_ACTION, WINDOW_INVALID, -1,
-                                                   static_cast<void*>(new CAction(ACTION_PAUSE)));
+        CServiceBroker::GetAppMessenger()->PostMsg(TMSG_MEDIA_PAUSE_IF_PLAYING);
     }
   }
 }

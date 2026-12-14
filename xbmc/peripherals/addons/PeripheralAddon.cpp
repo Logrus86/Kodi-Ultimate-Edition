@@ -22,6 +22,7 @@
 #include "peripherals/Peripherals.h"
 #include "peripherals/bus/virtual/PeripheralBusAddon.h"
 #include "peripherals/devices/PeripheralJoystick.h"
+#include "utils/ArtTypes.h"
 #include "utils/StringUtils.h"
 #include "utils/log.h"
 
@@ -355,7 +356,7 @@ void CPeripheralAddon::GetDirectory(const std::string& strPath, CFileItemList& i
     peripheralFile->SetProperty("class",
                                 PeripheralTypeTranslator::TypeToString(peripheral->Type()));
     peripheralFile->SetProperty("version", peripheral->GetVersionInfo());
-    peripheralFile->SetArt("icon", peripheral->GetIcon());
+    peripheralFile->SetArt(ART::TYPE::ICON, peripheral->GetIcon());
     items.Add(peripheralFile);
   }
 }
@@ -403,6 +404,9 @@ bool CPeripheralAddon::PerformDeviceScan(PeripheralScanResults& results)
     }
 
     m_ifc.peripheral->toAddon->free_scan_results(m_ifc.peripheral, peripheralCount, pScanResults);
+
+    // The bus repeats its scan every few seconds, so the batteries are read with it
+    UpdateBatteries();
 
     return true;
   }
@@ -461,6 +465,11 @@ bool CPeripheralAddon::ProcessEvents(void)
             case PERIPHERAL_EVENT_TYPE_DRIVER_AXIS:
             {
               joystickDevice->OnAxisMotion(event.DriverIndex(), event.AxisState());
+              break;
+            }
+            case PERIPHERAL_EVENT_TYPE_DRIVER_MOTION:
+            {
+              joystickDevice->OnMotion(event.DriverIndex(), event.AxisState());
               break;
             }
             default:
@@ -841,6 +850,39 @@ void CPeripheralAddon::PowerOffJoystick(unsigned int index)
     return;
 
   m_ifc.peripheral->toAddon->power_off_joystick(m_ifc.peripheral, index);
+}
+
+void CPeripheralAddon::UpdateBatteries()
+{
+  if (!m_ifc.peripheral->toAddon->get_joystick_battery)
+    return;
+
+  std::vector<std::pair<unsigned int, std::shared_ptr<CPeripheralJoystick>>> joysticks;
+  {
+    std::unique_lock lock(m_critSection);
+    for (const auto& [index, peripheral] : m_peripherals)
+    {
+      if (peripheral->Type() == PERIPHERAL_JOYSTICK)
+        joysticks.emplace_back(index, std::static_pointer_cast<CPeripheralJoystick>(peripheral));
+    }
+  }
+
+  for (const auto& [index, joystick] : joysticks)
+  {
+    JOYSTICK_BATTERY batteryStruct{JOYSTICK_BATTERY_STATE_UNKNOWN, -1};
+
+    PeripheralBattery battery;
+    if (m_ifc.peripheral->toAddon->get_joystick_battery(m_ifc.peripheral, index, &batteryStruct) ==
+        PERIPHERAL_NO_ERROR)
+      battery = CPeripheralAddonTranslator::TranslateBattery(batteryStruct);
+
+    if (battery != joystick->GetBattery())
+    {
+      CLog::LogF(LOGDEBUG, "{}: battery {} percent, state {}", joystick->DeviceName(),
+                 battery.level, static_cast<int>(battery.state));
+      joystick->SetBattery(battery);
+    }
+  }
 }
 
 void CPeripheralAddon::RegisterButtonMap(CPeripheral* device, IButtonMap* buttonMap)

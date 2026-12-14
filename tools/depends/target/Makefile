@@ -17,6 +17,7 @@ DEPENDS = \
   gmp \
   gnutls \
   harfbuzz \
+  libcdio \
   libffi \
   libgcrypt \
   libgpg-error \
@@ -24,6 +25,7 @@ DEPENDS = \
   libplist \
   libpng \
   libshairplay \
+  libtasn1 \
   libusb \
   libxml2 \
   nettle \
@@ -31,19 +33,13 @@ DEPENDS = \
   python3 \
   pythonmodule-pil \
   pythonmodule-pycryptodome \
-  pythonmodule-setuptools \
+  samba \
   sqlite3 \
   tinyxml \
   xz
 
-ifeq ($(ENABLE_GPLV3),yes)
-  DEPENDS+=samba-gplv3 libcdio-gplv3
-else
-  DEPENDS+=samba libcdio
-endif
-
 ifeq ($(OS),darwin_embedded)
-  EXCLUDED_DEPENDS = libusb libcdio libcdio-gplv3
+  EXCLUDED_DEPENDS = libusb libcdio
   ifeq ($(findstring appletv,$(TARGET_PLATFORM)),appletv)
     EXCLUDED_DEPENDS += libshairplay libplist
   endif
@@ -59,7 +55,7 @@ ifeq ($(OS),osx)
 endif
 
 ifeq ($(OS),android)
-  EXCLUDED_DEPENDS = libusb libcdio libcdio-gplv3
+  EXCLUDED_DEPENDS = libusb libcdio
   DEPENDS += dummy-libxbmc libdovi libuuid
   PYMODULE_DEPS = dummy-libxbmc
   LIBUUID = libuuid
@@ -68,7 +64,7 @@ endif
 ifeq ($(OS),wasm)
   DEPENDS += libuuid
   LIBUUID = libuuid
-  EXCLUDED_DEPENDS = libusb samba samba-gplv3 libcdio libcdio-gplv3
+  EXCLUDED_DEPENDS = libusb samba libcdio
 endif
 
 ZLIB=
@@ -151,20 +147,19 @@ $(DOWNLOAD_TARGETS):
 download: $(DOWNLOAD_TARGETS)
 
 crossguid: $(LIBUUID)
-curl: brotli openssl nghttp2 $(ZLIB)
+curl: brotli openssl nghttp2 $(ZLIB) zstd
 dbus: expat
 exiv2: $(ICONV) $(ZLIB) expat
-ffmpeg: $(ICONV) $(ZLIB) bzip2 gnutls dav1d $(LIBVA)
+ffmpeg: $(ICONV) $(ZLIB) bzip2 openssl dav1d $(LIBVA)
 fontconfig: freetype2 expat $(ICONV) $(LIBUUID)
 freetype2: bzip2 harfbuzz $(ZLIB)
 gettext: $(ICONV)
-gnutls: nettle $(ZLIB)
+gnutls: nettle libtasn1 $(ZLIB)
 harfbuzz: freetype2-noharfbuzz $(ICONV)
 libaacs: libgcrypt libgpg-error
 libass: fontconfig fribidi harfbuzz freetype2 $(ICONV)
 libbdplus: libaacs libgcrypt libgpg-error
 libbluray: fontconfig freetype2 $(ICONV) udfread libxml2 $(LIBAACS) $(LIBDPLUS) $(APACHEANT)
-libcdio-gplv3: $(ICONV)
 libcdio: $(ICONV)
 libdisplay-info: hwdata
 libevdev: libudev
@@ -175,21 +170,18 @@ libplist: $(ZLIB)
 libpng: $(ZLIB)
 libva: libdrm $(LIBVA_DEPS)
 libxml2: $(ZLIB)
-libxslt: libxml2
-libzip: bzip2 gnutls $(ZLIB)
-mariadb: openssl $(ICONV) $(ZLIB)
+libzip: bzip2 $(ZLIB)
+mariadb: openssl $(ICONV) $(ZLIB) zstd
 mesa: libdrm $(MESA_DEPS) $(ZLIB)
 nettle: gmp
 openssl: $(ZLIB)
 python3: expat gettext libxml2 sqlite3 openssl libffi bzip2 xz $(ICONV)
-pythonmodule-pil: bzip2 $(PYMODULE_DEPS) $(ZLIB) libjpeg-turbo libpng freetype2 python3 pythonmodule-setuptools
-pythonmodule-pycryptodome: $(PYMODULE_DEPS) python3 pythonmodule-setuptools
-pythonmodule-setuptools: $(PYMODULE_DEPS) python3
-samba-gplv3: gnutls $(ZLIB)
+pythonmodule-pil: bzip2 $(PYMODULE_DEPS) $(ZLIB) libjpeg-turbo libpng freetype2 python3
+pythonmodule-pycryptodome: $(PYMODULE_DEPS) python3
+samba: gnutls $(ZLIB) $(ICONV)
 taglib: utf8-cpp $(ZLIB)
 wayland: expat libffi
 waylandpp: wayland $(WAYLANDPP_DEPS)
-xz: gettext
 
 .installed-$(PLATFORM): $(DEPENDS)
 	touch $@
@@ -257,5 +249,6 @@ linux-system-gl-libs:
 	mkdir -p $(PREFIX)/lib/pkgconfig
 	[ -f $(PREFIX)/lib/pkgconfig/egl.pc ] || ln -sf $(HOST_LIB_PKGCONFIG)/egl.pc $(PREFIX)/lib/pkgconfig/egl.pc
 	[ -f $(PREFIX)/lib/pkgconfig/wayland-egl.pc ] || ln -sf $(HOST_LIB_PKGCONFIG)/wayland-egl.pc $(PREFIX)/lib/pkgconfig/wayland-egl.pc
+	[ -f $(PREFIX)/lib/pkgconfig/gbm.pc ] || ln -sf $(HOST_LIB_PKGCONFIG)/gbm.pc $(PREFIX)/lib/pkgconfig/gbm.pc
 	[ -f $(PREFIX)/lib/pkgconfig/gl.pc ] || ln -sf $(HOST_LIB_PKGCONFIG)/gl.pc $(PREFIX)/lib/pkgconfig/gl.pc
 	[ -f $(PREFIX)/lib/pkgconfig/glu.pc ] || ln -sf $(HOST_LIB_PKGCONFIG)/glu.pc $(PREFIX)/lib/pkgconfig/glu.pc

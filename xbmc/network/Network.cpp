@@ -6,18 +6,20 @@
  *  See LICENSES/README.md for more information.
  */
 
-#include <netdb.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <arpa/inet.h>
-
 #include "Network.h"
+
 #include "ServiceBroker.h"
+#include "SocketOptions.h"
 #include "messaging/ApplicationMessenger.h"
 #include "network/NetworkServices.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
 #include "utils/log.h"
+
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #ifdef TARGET_WINDOWS
 #include "platform/win32/WIN32Util.h"
 #include "utils/CharsetConverter.h"
@@ -143,6 +145,7 @@ bool CNetworkBase::IsLocalHost(const std::string& hostname)
       && StringUtils::EqualsNoCase(hostname, myhostname))
     return true;
 
+  [[maybe_unused]] auto interfaceListLock = LockInterfaceList();
   std::vector<CNetworkInterface*>& ifaces = GetInterfaceList();
   std::vector<CNetworkInterface*>::const_iterator iter = ifaces.begin();
   while (iter != ifaces.end())
@@ -159,6 +162,7 @@ bool CNetworkBase::IsLocalHost(const std::string& hostname)
 
 CNetworkInterface* CNetworkBase::GetFirstConnectedInterface()
 {
+  [[maybe_unused]] auto interfaceListLock = LockInterfaceList();
   CNetworkInterface* fallbackInterface = nullptr;
   for (CNetworkInterface* iface : GetInterfaceList())
   {
@@ -176,28 +180,30 @@ CNetworkInterface* CNetworkBase::GetFirstConnectedInterface()
 
 bool CNetworkBase::HasInterfaceForIP(unsigned long address)
 {
-   unsigned long subnet;
-   unsigned long local;
-   std::vector<CNetworkInterface*>& ifaces = GetInterfaceList();
-   std::vector<CNetworkInterface*>::const_iterator iter = ifaces.begin();
-   while (iter != ifaces.end())
-   {
-      CNetworkInterface* iface = *iter;
-      if (iface && iface->IsConnected())
-      {
-         subnet = ntohl(inet_addr(iface->GetCurrentNetmask().c_str()));
-         local = ntohl(inet_addr(iface->GetCurrentIPAddress().c_str()));
-         if( (address & subnet) == (local & subnet) )
-            return true;
-      }
-      ++iter;
-   }
+  [[maybe_unused]] auto interfaceListLock = LockInterfaceList();
+  unsigned long subnet;
+  unsigned long local;
+  std::vector<CNetworkInterface*>& ifaces = GetInterfaceList();
+  std::vector<CNetworkInterface*>::const_iterator iter = ifaces.begin();
+  while (iter != ifaces.end())
+  {
+    CNetworkInterface* iface = *iter;
+    if (iface && iface->IsConnected())
+    {
+      subnet = ntohl(inet_addr(iface->GetCurrentNetmask().c_str()));
+      local = ntohl(inet_addr(iface->GetCurrentIPAddress().c_str()));
+      if ((address & subnet) == (local & subnet))
+        return true;
+    }
+    ++iter;
+  }
 
    return false;
 }
 
 bool CNetworkBase::IsAvailable(void)
 {
+  [[maybe_unused]] auto interfaceListLock = LockInterfaceList();
   const std::vector<CNetworkInterface*>& ifaces = GetInterfaceList();
   return (!ifaces.empty());
 }
@@ -362,9 +368,6 @@ static const char* ConnectHostPort(SOCKET soc, const struct sockaddr_in& addr, s
 
 bool CNetworkBase::PingHost(unsigned long ipaddr, unsigned short port, unsigned int timeOutMs, bool readability_check)
 {
-  if (port == 0) // use icmp ping
-    return PingHost (ipaddr, timeOutMs);
-
   struct sockaddr_in addr;
   addr.sin_family = AF_INET;
   addr.sin_port = htons(port);
@@ -404,12 +407,6 @@ bool CNetworkBase::PingHost(unsigned long ipaddr, unsigned short port, unsigned 
 //true to bind to localhost only.
 std::vector<SOCKET> CreateTCPServerSocket(const int port, const bool bindLocal, const int backlog, const char *callerName)
 {
-#ifdef WINSOCK_VERSION
-  int yes = 1;
-#else
-  unsigned int yes = 1;
-#endif
-
   std::vector<SOCKET> sockets;
   struct addrinfo* results = nullptr;
 
@@ -430,8 +427,8 @@ std::vector<SOCKET> CreateTCPServerSocket(const int port, const bool bindLocal, 
     if (sock == INVALID_SOCKET)
       continue;
 
-    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
-    setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&yes), sizeof(yes));
+    KODI::NETWORK::SetReusePort(sock);
+    KODI::NETWORK::SetIPv6Only(sock, 1);
 
     if (bind(sock, result->ai_addr, result->ai_addrlen) != 0)
     {
@@ -488,38 +485,4 @@ void CNetworkBase::WaitForNet()
 
   CLog::Log(LOGINFO, "{}: No network interface did come up within {} s... Giving up...",
             __FUNCTION__, timeout);
-}
-
-std::string CNetworkBase::GetIpStr(const struct sockaddr* sa)
-{
-  std::string result;
-  if (!sa)
-    return result;
-
-  char buffer[INET6_ADDRSTRLEN] = {};
-  switch (sa->sa_family)
-  {
-  case AF_INET:
-    inet_ntop(AF_INET, &reinterpret_cast<const struct sockaddr_in *>(sa)->sin_addr, buffer, INET_ADDRSTRLEN);
-    break;
-  case AF_INET6:
-    inet_ntop(AF_INET6, &reinterpret_cast<const struct sockaddr_in6 *>(sa)->sin6_addr, buffer, INET6_ADDRSTRLEN);
-    break;
-  default:
-    return result;
-  }
-
-  result = buffer;
-  return result;
-}
-
-std::string CNetworkBase::GetMaskByPrefixLength(uint8_t prefixLength)
-{
-  if (prefixLength > 32)
-    return "";
-
-  struct sockaddr_in sa;
-  sa.sin_family = AF_INET;
-  sa.sin_addr.s_addr = htonl(~((1 << (32u - prefixLength)) - 1));;
-  return CNetworkBase::GetIpStr(reinterpret_cast<struct sockaddr*>(&sa));
 }

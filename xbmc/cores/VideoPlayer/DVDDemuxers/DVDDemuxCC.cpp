@@ -14,6 +14,7 @@
 #include "ServiceBroker.h"
 #include "cores/VideoPlayer/DVDCodecs/Overlay/contrib/cc_decoder708.h"
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
+#include "language/LanguageTag.h"
 #include "resources/LocalizeStrings.h"
 #include "resources/ResourcesComponent.h"
 #include "settings/Settings.h"
@@ -23,11 +24,12 @@
 #include "utils/log.h"
 
 #include <algorithm>
-#include <iterator>
-#include <ranges>
 #include <utility>
 
 namespace COLOR = KODI::UTILS::COLOR;
+
+using namespace KODI::UTILS;
+using namespace KODI::LANGUAGE;
 
 namespace
 {
@@ -175,7 +177,7 @@ DemuxPacket* CDVDDemuxCC::Read(DemuxPacket *pSrcPacket)
   }
 
   // Move temp buffer to reorder buffer
-  std::ranges::move(std::views::reverse(m_ccTempBuffer), std::back_inserter(m_ccReorderBuffer));
+  MoveCaptionBlocks(m_ccTempBuffer, m_ccReorderBuffer);
 
   if (!m_parser)
   {
@@ -237,7 +239,7 @@ void CDVDDemuxCC::Handler(int service, void *userdata)
     stream.source = STREAM_SOURCE_VIDEOMUX;
     stream.name = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(
         39206); // Closed Caption "CC"
-    stream.language = "und";
+    stream.language = CLanguageTag::Undetermined();
 
     auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
     if (settings->GetBool(CSettings::SETTING_SUBTITLES_CAPTIONSIMPAIRED))

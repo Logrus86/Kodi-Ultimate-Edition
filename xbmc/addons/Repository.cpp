@@ -17,7 +17,6 @@
 #include "addons/RepositoryUpdater.h"
 #include "addons/addoninfo/AddonInfo.h"
 #include "addons/addoninfo/AddonType.h"
-#include "filesystem/CurlFile.h"
 #include "filesystem/File.h"
 #include "filesystem/ZipFile.h"
 #include "games/GameServices.h"
@@ -31,6 +30,8 @@
 
 #include <algorithm>
 #include <iterator>
+#include <mutex>
+#include <set>
 #include <tuple>
 #include <utility>
 
@@ -40,6 +41,18 @@ using namespace KODI::MESSAGING;
 using KODI::UTILITY::CDigest;
 using KODI::UTILITY::TypedDigest;
 
+namespace
+{
+//! A repository is built each time add-ons are listed, so its configuration is reported only the
+//! first time each version of it is built
+bool IsFirstBuild(const std::string& id, const CAddonVersion& version)
+{
+  static std::mutex mutex;
+  static std::set<std::pair<std::string, std::string>> built;
+  std::scoped_lock lock(mutex);
+  return built.emplace(id, version.asString()).second;
+}
+} // unnamed namespace
 
 CRepository::ResolveResult CRepository::ResolvePathAndHash(const AddonPtr& addon) const
 {
@@ -63,7 +76,7 @@ CRepository::ResolveResult CRepository::ResolvePathAndHash(const AddonPtr& addon
   // Do not follow mirror redirect, we want the headers of the redirect response
   CURL url{path};
   url.SetProtocolOption("redirect-limit", "0");
-  CCurlFile file;
+  XFILE::CFile file;
   if (!file.Open(url))
   {
     CLog::Log(LOGERROR, "Could not fetch addon location and hash from {}", path);
@@ -74,9 +87,11 @@ CRepository::ResolveResult CRepository::ResolvePathAndHash(const AddonPtr& addon
 
   // Return the location from the header so we don't have to look it up again
   // (saves one request per addon install)
-  std::string location = file.GetRedirectURL();
+  std::string location = file.GetProperty(XFILE::FileProperty::REDIRECT_URL);
   // content-* headers are base64, convert to base16
-  TypedDigest hash{dirIt->hashType, StringUtils::ToHexadecimal(Base64::Decode(file.GetHttpHeader().GetValue(std::string("content-") + hashTypeStr)))};
+  TypedDigest hash{dirIt->hashType,
+                   StringUtils::ToHexadecimal(Base64::Decode(file.GetProperty(
+                       XFILE::FileProperty::RESPONSE_HEADER, "content-" + hashTypeStr)))};
 
   if (hash.Empty())
   {
@@ -108,12 +123,24 @@ CRepository::CRepository(const AddonInfoPtr& addonInfo) : CAddon(addonInfo, Addo
   if (addonver)
     version = addonver->Version();
 
+  const bool firstBuild{IsFirstBuild(ID(), Version())};
+
   for (const auto& [_, addonExtensions] : Type(AddonType::REPOSITORY)->GetElements("dir"))
   {
     RepositoryDirInfo dir = ParseDirConfiguration(addonExtensions);
+    if (firstBuild && dir.hashType == CDigest::Type::MD5)
+    {
+      CLog::LogF(LOGWARNING, "Repository has MD5 hashes enabled - this hash function is broken and "
+                             "will only guard against unintentional data corruption");
+    }
     if ((dir.minversion.empty() || version >= dir.minversion) &&
         (dir.maxversion.empty() || version <= dir.maxversion))
       m_dirs.emplace_back(std::move(dir));
+  }
+
+  if (!firstBuild)
+  {
+    return;
   }
 
   // old (dharma compatible) way of defining the addon repository structure, is no longer supported
@@ -209,14 +236,16 @@ bool CRepository::FetchIndex(const RepositoryDirInfo& repo,
                              std::string const& digest,
                              std::vector<AddonInfoPtr>& addons) noexcept
 {
-  XFILE::CCurlFile http;
+  XFILE::CFile http;
 
-  std::string response;
-  if (!http.Get(repo.info, response))
+  std::vector<uint8_t> data;
+  if (http.LoadFile(CURL(repo.info), data) <= 0)
   {
     CLog::Log(LOGERROR, "CRepository: failed to read {}", repo.info);
     return false;
   }
+
+  std::string response(data.begin(), data.end());
 
   if (repo.checksumType != CDigest::Type::INVALID)
   {
@@ -321,11 +350,6 @@ RepositoryDirInfo CRepository::ParseDirConfiguration(const CAddonExtensions& con
   if (!hashStr.empty() && hashStr != "false")
   {
     dir.hashType = CDigest::TypeFromString(hashStr);
-    if (dir.hashType == CDigest::Type::MD5)
-    {
-      CLog::LogF(LOGWARNING, "Repository has MD5 hashes enabled - this hash function is broken and "
-                             "will only guard against unintentional data corruption");
-    }
   }
 
   dir.minversion = CAddonVersion{configuration.GetValue("@minversion").asString()};

@@ -30,5 +30,6 @@ private:
 #endif
   std::vector<std::string> m_diskUsage;
   bool m_privacyPolicyLoaded{false};
+  bool m_hasBattery{false};
 };
 

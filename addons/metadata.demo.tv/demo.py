@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-2.0-or-later
     See LICENSES/README.md for more information.
 """
+import json
 import sys
 import urllib.parse
 
@@ -72,7 +73,7 @@ elif action == 'getdetails':
                       xbmc.Actor('monkey', 'orange', order=1, thumbnail='/home/akva/Pictures/coffee.jpg')])
         tags.addAvailableArtwork('DefaultBackFanart.png', 'banner')
         tags.addAvailableArtwork('/home/akva/Pictures/hawaii-shirt.png', 'poster')
-        liz.setAvailableFanart([{'image': 'DefaultBackFanart.png', 'preview': 'DefaultBackFanart.png'},
+        tags.setAvailableFanart([{'image': 'DefaultBackFanart.png', 'preview': 'DefaultBackFanart.png'},
                                 {'image': '/home/akva/Pictures/hawaii-shirt.png',
                                  'preview': '/home/akva/Pictures/hawaii-shirt.png'}])
         xbmcplugin.setResolvedUrl(handle=plugin_handle, succeeded=True, listitem=liz)
@@ -133,7 +134,7 @@ elif action == 'getepisodedetails':
                       xbmc.Actor('monkey', 'orange', order=1, thumbnail='/home/akva/Pictures/coffee.jpg')])
         tags.addAvailableArtwork('DefaultBackFanart.png', 'banner')
         tags.addAvailableArtwork('/home/akva/Pictures/hawaii-shirt.png', 'poster')
-        liz.setAvailableFanart([{'image': 'DefaultBackFanart.png', 'preview': 'DefaultBackFanart.png'},
+        tags.setAvailableFanart([{'image': 'DefaultBackFanart.png', 'preview': 'DefaultBackFanart.png'},
                                 {'image': '/home/akva/Pictures/hawaii-shirt.png',
                                  'preview': '/home/akva/Pictures/hawaii-shirt.png'}])
         xbmcplugin.setResolvedUrl(handle=plugin_handle, succeeded=True, listitem=liz)
@@ -171,10 +172,19 @@ elif action == 'getepisodedetails':
                       xbmc.Actor('monkey', 'orange', order=1, thumbnail='/home/akva/Pictures/coffee.jpg')])
         tags.addAvailableArtwork('DefaultBackFanart.png', 'banner')
         tags.addAvailableArtwork('/home/akva/Pictures/hawaii-shirt.png', 'poster')
-        liz.setAvailableFanart([{'image': 'DefaultBackFanart.png', 'preview': 'DefaultBackFanart.png'},
+        tags.setAvailableFanart([{'image': 'DefaultBackFanart.png', 'preview': 'DefaultBackFanart.png'},
                                 {'image': '/home/akva/Pictures/hawaii-shirt.png',
                                  'preview': '/home/akva/Pictures/hawaii-shirt.png'}])
         xbmcplugin.setResolvedUrl(handle=plugin_handle, succeeded=True, listitem=liz)
+
+elif action == 'getartwork':
+    # id is the show's default unique id, which may be another site's: uniqueIDs gives them all, by
+    # type
+    uniqueids = json.loads(params.get('uniqueIDs', '{}'))
+    xbmc.log(f'Get artwork callback "{params["id"]}", unique ids {uniqueids}', xbmc.LOGDEBUG)
+    liz = xbmcgui.ListItem('Demo show 1', offscreen=True)
+    liz.getVideoInfoTag().addAvailableArtwork('/home/akva/Pictures/hawaii-shirt.png', 'poster')
+    xbmcplugin.setResolvedUrl(handle=plugin_handle, succeeded=True, listitem=liz)
 
 elif action == 'nfourl':
     nfo = params['nfo']

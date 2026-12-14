@@ -65,14 +65,16 @@ namespace XFILE
       void Cancel();
       void Reset();
       void SetUserAgent(const std::string& sUserAgent) { m_userAgent = sUserAgent; }
-      void SetProxy(const std::string &type, const std::string &host, uint16_t port,
-                    const std::string &user, const std::string &password);
       void SetCustomRequest(const std::string &request) { m_customrequest = request; }
       void SetAcceptEncoding(const std::string& encoding) { m_acceptencoding = encoding; }
       void SetAcceptCharset(const std::string& charset) { m_acceptCharset = charset; }
       void SetTimeout(int connecttimeout) { m_connecttimeout = connecttimeout; }
       void SetLowSpeedTime(int lowspeedtime) { m_lowspeedtime = lowspeedtime; }
-      void SetPostData(const std::string& postdata) { m_postdata = postdata; }
+      void SetPostData(const std::string& postdata)
+      {
+        m_postdata = postdata;
+        m_postdataset = true;
+      }
       void SetReferer(const std::string& referer) { m_referer = referer; }
       void SetCookie(const std::string& cookie) { m_cookie = cookie; }
       void SetMimeType(const std::string& mimetype) { SetRequestHeader("Content-Type", mimetype); }
@@ -84,7 +86,6 @@ namespace XFILE
 
       const CHttpHeader& GetHttpHeader() const { return m_state->m_httpheader; }
       const std::string& GetURL() const { return m_url; }
-      std::string GetRedirectURL();
 
       /* static function that will get content type of a file */
       static bool GetHttpHeader(const CURL &url, CHttpHeader &headers);

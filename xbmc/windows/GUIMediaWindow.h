@@ -12,16 +12,22 @@
 #include "filesystem/DirectoryHistory.h"
 #include "filesystem/VirtualDirectory.h"
 #include "guilib/GUIWindow.h"
-#include "playlists/SmartPlayList.h"
 #include "view/GUIViewControl.h"
 
 #include <atomic>
+#include <memory>
 
 class CFileItemList;
 class CGUIViewState;
 enum class SourceType;
+struct LABEL_MASKS;
 
 class TiXmlElement;
+
+namespace KODI::MEDIA
+{
+class CLibraryQuery;
+}
 
 // base class for all media windows
 class CGUIMediaWindow : public CGUIWindow
@@ -126,7 +132,7 @@ protected:
    \param filter the filter to use.
    \sa FilterItems
    */
-  void OnFilterItems(const std::string &filter);
+  virtual void OnFilterItems(const std::string& filter);
 
   /* \brief Retrieve the filtered item list
    \param filter filter to apply
@@ -208,7 +214,7 @@ protected:
   int m_iLastControl;
   std::string m_startDirectory;
 
-  KODI::PLAYLIST::CSmartPlaylist m_filter;
+  const std::unique_ptr<KODI::MEDIA::CLibraryQuery> m_filter;
   bool m_canFilterAdvanced;
   /*! \brief Contains the path used for filtering (including any active filter)
 
@@ -223,5 +229,8 @@ protected:
    \sa Update
    */
   std::string m_strFilterPath;
+  // Last library filter node and the db path of its items; that db path is loaded through the node
+  std::string m_libraryFilterNodePath;
+  std::string m_libraryFilterDbPath;
   bool m_backgroundLoad = false;
 };

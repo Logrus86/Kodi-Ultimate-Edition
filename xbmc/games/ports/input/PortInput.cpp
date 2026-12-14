@@ -54,6 +54,12 @@ void CPortInput::UnregisterInput(JOYSTICK::IInputProvider* provider)
     provider->UnregisterInputHandler(this);
     provider->UnregisterInputHandler(m_inputSink.get());
   }
+  else
+  {
+    // The provider is gone, and the receivers it gave us go with it
+    ResetInputReceiver();
+    m_inputSink->ResetInputReceiver();
+  }
 }
 
 float CPortInput::GetActivation() const
@@ -119,6 +125,11 @@ bool CPortInput::OnAccelerometerMotion(const std::string& feature, float x, floa
     return false;
 
   return m_gameInput->OnAccelerometerMotion(feature, x, y, z);
+}
+
+bool CPortInput::OnMotion(const JOYSTICK::MotionState& state)
+{
+  return m_gameInput->OnMotion(state);
 }
 
 bool CPortInput::OnWheelMotion(const std::string& feature,

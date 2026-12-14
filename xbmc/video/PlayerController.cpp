@@ -18,6 +18,7 @@
 #include "guilib/GUIComponent.h"
 #include "guilib/GUISliderControl.h"
 #include "guilib/GUIWindowManager.h"
+#include "guilib/guiinfo/GUIInfoUtils.h"
 #include "input/actions/Action.h"
 #include "input/actions/ActionIDs.h"
 #include "resources/LocalizeStrings.h"
@@ -28,15 +29,26 @@
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
 #include "settings/SubtitlesSettings.h"
-#include "utils/LangCodeExpander.h"
 #include "utils/StringUtils.h"
 #include "utils/Variant.h"
+#include "video/PlayerControllerActions.h"
+#include "video/VideoStreamSelect.h"
 #include "video/dialogs/GUIDialogAudioSettings.h"
 #include "video/guilib/VideoStreamSelectHelper.h"
 #include "windowing/WinSystem.h"
 
+#include <algorithm>
+#include <string_view>
+
 using namespace KODI;
 using namespace UTILS;
+
+namespace
+{
+// Each stream selection makes the previous announcement obsolete, so tagging them with a
+// common group lets the newly selected stream be announced right away.
+constexpr std::string_view STREAM_TOAST_GROUP{"player.stream"};
+} // unnamed namespace
 
 CPlayerController::CPlayerController()
 {
@@ -67,13 +79,14 @@ bool CPlayerController::OnAction(const CAction &action)
     {
       case ACTION_SHOW_SUBTITLES:
       {
+        //! @todo combine processing of ACTION_SHOW_SUBTITLES with ACTION_NEXT_SUBTITLE and the other stream actions
         if (appPlayer->GetSubtitleCount() == 0)
         {
           CGUIDialogKaiToast::QueueNotification(
               CGUIDialogKaiToast::Info,
               CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(287),
               CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(10005), DisplTime,
-              false, MsgTime);
+              false, MsgTime, STREAM_TOAST_GROUP);
           return true;
         }
 
@@ -82,12 +95,9 @@ bool CPlayerController::OnAction(const CAction &action)
         std::string sub;
         if (subsOn)
         {
-          std::string lang;
           SubtitleStreamInfo info;
           appPlayer->GetSubtitleStreamInfo(CURRENT_STREAM, info);
-          if (!g_LangCodeExpander.Lookup(info.language, lang))
-            lang =
-                CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13205); // Unknown
+          const std::string lang{GUILIB::GUIINFO::CGUIInfoUtils::FormatLanguage(info.language)};
 
           if (info.name.empty())
             sub = lang;
@@ -105,7 +115,7 @@ bool CPlayerController::OnAction(const CAction &action)
         CGUIDialogKaiToast::QueueNotification(
             CGUIDialogKaiToast::Info,
             CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(287), sub, DisplTime,
-            false, MsgTime);
+            false, MsgTime, STREAM_TOAST_GROUP);
         return true;
       }
 
@@ -122,59 +132,63 @@ bool CPlayerController::OnAction(const CAction &action)
         if (appPlayer->GetSubtitleCount() == 0)
           return true;
 
-        int currentSub = appPlayer->GetSubtitle();
-        bool currentSubVisible = true;
+        using namespace KODI::VIDEO;
+        const std::vector<SubtitleStreamInfoExt> streams =
+            CVideoStreamSelect::GetSubtitleStreams(appPlayer.get());
 
-        if (appPlayer->GetSubtitleVisible())
+        // Find the current logical sub track from the internal id
+        const int currentStreamId = appPlayer->GetSubtitle();
+        auto it = std::ranges::find(streams, currentStreamId, &SubtitleStreamInfoExt::streamId);
+        if (it == streams.end())
+          return true;
+        const int currentIndex = static_cast<int>(std::distance(streams.begin(), it));
+
+        const bool visible = appPlayer->GetSubtitleVisible();
+
+        SubtitleTrackAction act = SubtitleTrackAction::NEXT;
+        if (action.GetID() == ACTION_PREV_SUBTITLE)
+          act = SubtitleTrackAction::PREV;
+        else if (action.GetID() == ACTION_CYCLE_SUBTITLE)
+          act = SubtitleTrackAction::CYCLE;
+
+        const auto [newIndex, newVisible] = CPlayerControllerActions::ExecSubtitleTrackAction(
+            static_cast<int>(streams.size()), currentIndex, visible, act);
+
+        if (newIndex < 0 || newIndex >= static_cast<int>(streams.size()))
+          return true;
+
+        it = streams.begin() + newIndex;
+
+        // Change track and visibility
+        if (newVisible != visible)
+          appPlayer->SetSubtitleVisible(newVisible);
+        if (it->streamId != currentStreamId)
+          appPlayer->SetSubtitle(it->streamId);
+
+        // Toast
+        std::string sub;
+        if (newVisible)
         {
-          currentSub += (action.GetID() == ACTION_PREV_SUBTITLE) ? -1 : 1;
-          if (currentSub < 0 || currentSub >= appPlayer->GetSubtitleCount())
-          {
-            currentSub = 0;
-            if (action.GetID() != ACTION_CYCLE_SUBTITLE)
-            {
-              appPlayer->SetSubtitleVisible(false);
-              currentSubVisible = false;
-            }
-          }
-          appPlayer->SetSubtitle(currentSub);
-        }
-        else if (action.GetID() != ACTION_CYCLE_SUBTITLE)
-        {
-          if (currentSub == 0 && action.GetID() == ACTION_PREV_SUBTITLE)
-          {
-            currentSub = appPlayer->GetSubtitleCount() - 1;
-            appPlayer->SetSubtitle(currentSub);
-          }
-          appPlayer->SetSubtitleVisible(true);
-        }
+          sub = it->languageDesc;
 
-        std::string sub, lang;
-        if (currentSubVisible)
-        {
-          SubtitleStreamInfo info;
-          appPlayer->GetSubtitleStreamInfo(currentSub, info);
-          if (!g_LangCodeExpander.Lookup(info.language, lang))
-            lang =
-                CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13205); // Unknown
+          if (!it->name.empty())
+            sub += " - " + it->name;
 
-          if (info.name.empty())
-            sub = lang;
-          else
-            sub = StringUtils::Format("{} - {}", lang, info.name);
-
-          if (!info.codecDesc.empty())
-            sub.append(StringUtils::Format(" ({})", info.codecDesc));
-          else if (!info.codecName.empty())
-            sub.append(StringUtils::Format(" ({})", info.codecName));
+          if (!it->codecDesc.empty())
+            sub += " (" + it->codecDesc + ")";
+          else if (!it->codecName.empty())
+            sub += " (" + it->codecName + ")";
         }
         else
-          sub = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(1223);
+        {
+          sub =
+              CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(1223); // "Disabled"
+        }
 
         CGUIDialogKaiToast::QueueNotification(
             CGUIDialogKaiToast::Info,
             CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(287), sub, DisplTime,
-            false, MsgTime);
+            false, MsgTime, STREAM_TOAST_GROUP);
         return true;
       }
 
@@ -277,33 +291,7 @@ bool CPlayerController::OnAction(const CAction &action)
 			  return true;
 		  }
 #endif
-        if (appPlayer->GetAudioStreamCount() == 1)
-          return true;
-
-        int currentAudio = appPlayer->GetAudioStream();
-        int audioStreamCount = appPlayer->GetAudioStreamCount();
-
-        if (++currentAudio >= audioStreamCount)
-          currentAudio = 0;
-        appPlayer->SetAudioStream(currentAudio); // Set the audio stream to the one selected
-
-        std::string lan;
-        AudioStreamInfo info;
-        appPlayer->GetAudioStreamInfo(currentAudio, info);
-        if (!g_LangCodeExpander.Lookup(info.language, lan))
-          lan = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13205); // Unknown
-
-        std::string textInfo = lan;
-        if (!info.name.empty())
-          textInfo += " - " + info.name;
-        if (!info.codecDesc.empty())
-          textInfo += " (" + info.codecDesc + ")";
-
-        std::string caption = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(460);
-        caption += StringUtils::Format(" ({}/{})", currentAudio + 1, audioStreamCount);
-        CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Info, caption, textInfo,
-                                              DisplTime, false, MsgTime);
-        return true;
+        return NextAudioStream();
       }
 
       case ACTION_DIALOG_SELECT_AUDIO:
@@ -317,50 +305,34 @@ bool CPlayerController::OnAction(const CAction &action)
         if (appPlayer->GetVideoStreamCount() == 1)
           return true;
 
-        int currentVideo = appPlayer->GetVideoStream();
-        int videoStreamCount = appPlayer->GetVideoStreamCount();
+        using namespace KODI::VIDEO;
+        const std::vector<VideoStreamInfoExt> streams =
+            CVideoStreamSelect::GetVideoStreams(appPlayer.get());
 
-        if (++currentVideo >= videoStreamCount)
-          currentVideo = 0;
-        appPlayer->SetVideoStream(currentVideo);
-        VideoStreamInfo info;
-        appPlayer->GetVideoStreamInfo(currentVideo, info);
+        // Find the current logical sub track from the internal id
+        const int currentStreamId = appPlayer->GetVideoStream();
+        auto it = std::ranges::find(streams, currentStreamId, &VideoStreamInfoExt::streamId);
+        if (it == streams.end())
+          return true;
+        const int currentIndex = static_cast<int>(std::distance(streams.begin(), it));
+
+        const int newIndex = (currentIndex + 1) % streams.size();
+
+        it = streams.begin() + newIndex;
+        appPlayer->SetVideoStream(it->streamId);
+
+        // Toast
         std::string caption =
             CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(38031);
-        caption += StringUtils::Format(" ({}/{})", currentVideo + 1, videoStreamCount);
-        CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Info, caption, info.name, DisplTime, false, MsgTime);
+        caption += StringUtils::Format(" ({}/{})", newIndex + 1, streams.size());
+        CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Info, caption, it->name,
+                                              DisplTime, false, MsgTime, STREAM_TOAST_GROUP);
         return true;
       }
 
       case ACTION_DIALOG_SELECT_VIDEO:
       {
         VIDEO::GUILIB::OpenDialogSelectVideoStream();
-        return true;
-      }
-
-      case ACTION_ZOOM_IN:
-      {
-        CVideoSettings vs = appPlayer->GetVideoSettings();
-        vs.m_CustomZoomAmount += 0.01f;
-        if (vs.m_CustomZoomAmount > 2.f)
-          vs.m_CustomZoomAmount = 2.f;
-        vs.m_ViewMode = ViewModeCustom;
-        appPlayer->SetRenderViewMode(ViewModeCustom, vs.m_CustomZoomAmount, vs.m_CustomPixelRatio,
-                                     vs.m_CustomVerticalShift, vs.m_CustomNonLinStretch);
-        ShowSlider(action.GetID(), 216, vs.m_CustomZoomAmount, 0.5f, 0.1f, 2.0f);
-        return true;
-      }
-
-      case ACTION_ZOOM_OUT:
-      {
-        CVideoSettings vs = appPlayer->GetVideoSettings();
-        vs.m_CustomZoomAmount -= 0.01f;
-        if (vs.m_CustomZoomAmount < 0.5f)
-          vs.m_CustomZoomAmount = 0.5f;
-        vs.m_ViewMode = ViewModeCustom;
-        appPlayer->SetRenderViewMode(ViewModeCustom, vs.m_CustomZoomAmount, vs.m_CustomPixelRatio,
-                                     vs.m_CustomVerticalShift, vs.m_CustomNonLinStretch);
-        ShowSlider(action.GetID(), 216, vs.m_CustomZoomAmount, 0.5f, 0.1f, 2.0f);
         return true;
       }
 
@@ -371,7 +343,7 @@ bool CPlayerController::OnAction(const CAction &action)
         if (vs.m_CustomPixelRatio > 2.f)
           vs.m_CustomPixelRatio = 2.f;
         vs.m_ViewMode = ViewModeCustom;
-        appPlayer->SetRenderViewMode(ViewModeCustom, vs.m_CustomZoomAmount, vs.m_CustomPixelRatio,
+        appPlayer->SetRenderViewMode(ViewModeCustom, vs.m_CustomPixelRatio,
                                      vs.m_CustomVerticalShift, vs.m_CustomNonLinStretch);
         ShowSlider(action.GetID(), 217, vs.m_CustomPixelRatio, 0.5f, 0.1f, 2.0f);
         return true;
@@ -384,7 +356,7 @@ bool CPlayerController::OnAction(const CAction &action)
         if (vs.m_CustomPixelRatio < 0.5f)
           vs.m_CustomPixelRatio = 0.5f;
         vs.m_ViewMode = ViewModeCustom;
-        appPlayer->SetRenderViewMode(ViewModeCustom, vs.m_CustomZoomAmount, vs.m_CustomPixelRatio,
+        appPlayer->SetRenderViewMode(ViewModeCustom, vs.m_CustomPixelRatio,
                                      vs.m_CustomVerticalShift, vs.m_CustomNonLinStretch);
         ShowSlider(action.GetID(), 217, vs.m_CustomPixelRatio, 0.5f, 0.1f, 2.0f);
         return true;
@@ -397,7 +369,7 @@ bool CPlayerController::OnAction(const CAction &action)
         if (vs.m_CustomVerticalShift < -2.0f)
           vs.m_CustomVerticalShift = -2.0f;
         vs.m_ViewMode = ViewModeCustom;
-        appPlayer->SetRenderViewMode(ViewModeCustom, vs.m_CustomZoomAmount, vs.m_CustomPixelRatio,
+        appPlayer->SetRenderViewMode(ViewModeCustom, vs.m_CustomPixelRatio,
                                      vs.m_CustomVerticalShift, vs.m_CustomNonLinStretch);
         ShowSlider(action.GetID(), 225, vs.m_CustomVerticalShift, -2.0f, 0.1f, 2.0f);
         return true;
@@ -410,7 +382,7 @@ bool CPlayerController::OnAction(const CAction &action)
         if (vs.m_CustomVerticalShift > 2.0f)
           vs.m_CustomVerticalShift = 2.0f;
         vs.m_ViewMode = ViewModeCustom;
-        appPlayer->SetRenderViewMode(ViewModeCustom, vs.m_CustomZoomAmount, vs.m_CustomPixelRatio,
+        appPlayer->SetRenderViewMode(ViewModeCustom, vs.m_CustomPixelRatio,
                                      vs.m_CustomVerticalShift, vs.m_CustomNonLinStretch);
         ShowSlider(action.GetID(), 225, vs.m_CustomVerticalShift, -2.0f, 0.1f, 2.0f);
         return true;
@@ -610,7 +582,59 @@ bool CPlayerController::OnAction(const CAction &action)
         break;
     }
   }
+  else if (appPlayer->IsPlayingAudio())
+  {
+    switch (action.GetID())
+    {
+      case ACTION_AUDIO_NEXT_LANGUAGE:
+        return NextAudioStream();
+
+      default:
+        break;
+    }
+  }
   return false;
+}
+
+bool CPlayerController::NextAudioStream()
+{
+  const unsigned int MsgTime = 300;
+  const unsigned int DisplTime = 2000;
+
+  auto& components = CServiceBroker::GetAppComponents();
+  const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+
+  if (appPlayer->GetAudioStreamCount() < 2)
+    return true;
+
+  using namespace KODI::VIDEO;
+  const std::vector<AudioStreamInfoExt> streams =
+      CVideoStreamSelect::GetAudioStreams(appPlayer.get());
+
+  // Find the current logical sub track from the internal id
+  const int currentStreamId = appPlayer->GetAudioStream();
+  auto it = std::ranges::find(streams, currentStreamId, &AudioStreamInfoExt::streamId);
+  if (it == streams.end())
+    return true;
+  const int currentIndex = static_cast<int>(std::distance(streams.begin(), it));
+
+  const int newIndex = (currentIndex + 1) % streams.size();
+
+  it = streams.begin() + newIndex;
+  appPlayer->SetAudioStream(it->streamId);
+
+  // Toast
+  std::string textInfo = it->languageDesc;
+  if (!it->name.empty())
+    textInfo += " - " + it->name;
+  if (!it->codecDesc.empty())
+    textInfo += " (" + it->codecDesc + ")";
+
+  std::string caption = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(460);
+  caption += StringUtils::Format(" ({}/{})", newIndex + 1, streams.size());
+  CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Info, caption, textInfo, DisplTime,
+                                        false, MsgTime, STREAM_TOAST_GROUP);
+  return true;
 }
 
 void CPlayerController::ShowSlider(int action, int label, float value, float min, float delta, float max, bool modal)

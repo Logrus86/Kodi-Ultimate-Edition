@@ -6,18 +6,34 @@
  *  See LICENSES/README.md for more information.
  */
 
+#include "FileItem.h"
+#include "FileItemList.h"
 #include "URL.h"
+#include "filesystem/Directory.h"
+#include "filesystem/File.h"
+#include "filesystem/IDirectory.h"
 #include "filesystem/NFSFile.h"
 #include "test/TestUtils.h"
+#include "utils/URIUtils.h"
 
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
 #include <errno.h>
+#include <map>
+#include <memory>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 
 using ::testing::Test;
 using ::testing::WithParamInterface;
 using ::testing::ValuesIn;
+
+using namespace std::chrono_literals;
 
 struct SplitPath
 {
@@ -82,3 +98,269 @@ TEST_P(TestNfs, splitUrlIntoExportAndPath)
 }
 
 INSTANTIATE_TEST_SUITE_P(NfsFile, TestNfs, ValuesIn(g_TestData));
+
+namespace
+{
+constexpr unsigned int MAX_CONTEXTS = 4;
+constexpr auto KEY = "server/export";
+
+class TestNfsContextPool : public Test
+{
+protected:
+  CNfsContextLease Checkout(const std::string& key = KEY, unsigned int maxContexts = MAX_CONTEXTS)
+  {
+    return m_pool.Checkout(key, maxContexts,
+                           [this, &key]
+                           {
+                             m_created++;
+                             return std::make_shared<CNfsContext>(key, "server", "/export",
+                                                                  nullptr);
+                           });
+  }
+
+  // Checks out a context on each of count threads at once, and holds them all.
+  std::vector<CNfsContextLease> CheckoutConcurrently(unsigned int count)
+  {
+    std::vector<CNfsContextLease> leases(count);
+    std::vector<std::thread> threads;
+    for (unsigned int i = 0; i < count; ++i)
+      threads.emplace_back([this, &leases, i] { leases[i] = Checkout(); });
+    for (auto& thread : threads)
+      thread.join();
+    return leases;
+  }
+
+  static std::map<CNfsContext*, unsigned int> CountUsers(
+      const std::vector<CNfsContextLease>& leases)
+  {
+    std::map<CNfsContext*, unsigned int> users;
+    for (const auto& lease : leases)
+      users[&*lease]++;
+    return users;
+  }
+
+  CNfsContextPool m_pool;
+  std::atomic<unsigned int> m_created{0};
+};
+} // namespace
+
+TEST_F(TestNfsContextPool, ReusesContextWithoutUsers)
+{
+  CNfsContext* first = nullptr;
+  {
+    const CNfsContextLease lease = Checkout();
+    first = &*lease;
+  }
+  const CNfsContextLease lease = Checkout();
+  EXPECT_EQ(first, &*lease);
+  EXPECT_EQ(1u, m_created);
+}
+
+TEST_F(TestNfsContextPool, ConcurrentCheckoutsTakeDistinctContexts)
+{
+  for (int round = 0; round < 100; ++round)
+  {
+    const auto leases = CheckoutConcurrently(MAX_CONTEXTS);
+    EXPECT_EQ(MAX_CONTEXTS, CountUsers(leases).size());
+  }
+  EXPECT_EQ(MAX_CONTEXTS, m_created);
+}
+
+TEST_F(TestNfsContextPool, SaturatedPoolSharesContextsEvenly)
+{
+  const auto leases = CheckoutConcurrently(MAX_CONTEXTS * 3);
+  const auto users = CountUsers(leases);
+  EXPECT_EQ(MAX_CONTEXTS, users.size());
+  for (const auto& [context, count] : users)
+    EXPECT_EQ(3u, count);
+  EXPECT_EQ(MAX_CONTEXTS, m_created);
+}
+
+TEST_F(TestNfsContextPool, ExportsHaveSeparateContexts)
+{
+  const CNfsContextLease first = Checkout("server/one", 1);
+  const CNfsContextLease second = Checkout("server/two", 1);
+  EXPECT_NE(&*first, &*second);
+  EXPECT_EQ(2u, m_created);
+}
+
+TEST_F(TestNfsContextPool, RetiredContextIsNotHandedOut)
+{
+  std::vector<CNfsContextLease> leases;
+  for (unsigned int i = 0; i < MAX_CONTEXTS; ++i)
+    leases.push_back(Checkout());
+
+  // held throughout, as by a file still open on it
+  const CNfsContextLease retired = std::move(leases.front());
+  m_pool.Retire(*retired);
+  leases.clear();
+
+  for (unsigned int i = 0; i < MAX_CONTEXTS * 2; ++i)
+    leases.push_back(Checkout());
+  const auto users = CountUsers(leases);
+  EXPECT_EQ(MAX_CONTEXTS, users.size());
+  EXPECT_FALSE(users.contains(&*retired));
+  EXPECT_EQ(MAX_CONTEXTS + 1, m_created);
+}
+
+TEST_F(TestNfsContextPool, FailedCreationTakesNoPlace)
+{
+  const CNfsContextLease failed =
+      m_pool.Checkout(KEY, 1, [] { return std::shared_ptr<CNfsContext>(); });
+  EXPECT_FALSE(failed);
+
+  const CNfsContextLease lease = Checkout(KEY, 1);
+  EXPECT_TRUE(lease);
+  EXPECT_EQ(1u, m_created);
+}
+
+TEST_F(TestNfsContextPool, ExtraContextsCloseBeforeTheFirst)
+{
+  CNfsContextLease first = Checkout();
+  CNfsContextLease extra = Checkout();
+  CNfsContext* const firstContext = &*first;
+  CNfsContext* const extraContext = &*extra;
+  first.Reset();
+  extra.Reset();
+
+  const auto now = std::chrono::steady_clock::now();
+  const auto idle = m_pool.TakeUnused(now + 45s, false);
+  ASSERT_EQ(1u, idle.size());
+  EXPECT_EQ(extraContext, idle.front().get());
+
+  const auto expired = m_pool.TakeUnused(now + 61s, false);
+  ASSERT_EQ(1u, expired.size());
+  EXPECT_EQ(firstContext, expired.front().get());
+}
+
+TEST_F(TestNfsContextPool, TakingAllUnusedLeavesContextsInUse)
+{
+  CNfsContextLease inUse = Checkout();
+  CNfsContext* const usedContext = &*inUse;
+  CNfsContext* unusedContext = nullptr;
+  {
+    const CNfsContextLease lease = Checkout();
+    unusedContext = &*lease;
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  const auto unused = m_pool.TakeUnused(now, true);
+  ASSERT_EQ(1u, unused.size());
+  EXPECT_EQ(unusedContext, unused.front().get());
+
+  inUse.Reset();
+  const auto released = m_pool.TakeUnused(now, true);
+  ASSERT_EQ(1u, released.size());
+  EXPECT_EQ(usedContext, released.front().get());
+}
+
+TEST_F(TestNfsContextPool, RetiredContextIsDestroyedWithItsLastLease)
+{
+  std::weak_ptr<CNfsContext> created;
+  const auto create = [&created]
+  {
+    auto context = std::make_shared<CNfsContext>(KEY, "server", "/export", nullptr);
+    created = context;
+    return context;
+  };
+
+  CNfsContextLease first = m_pool.Checkout(KEY, 1, create);
+  CNfsContextLease second = m_pool.Checkout(KEY, 1, create);
+  m_pool.Retire(*first);
+
+  first.Reset();
+  EXPECT_FALSE(created.expired());
+  second.Reset();
+  EXPECT_TRUE(created.expired());
+}
+
+/*!
+ A folder on an NFS export, listed through NFS and written through another protocol that reaches the
+ same folder, from KODI_TEST_NFS_ROOT and KODI_TEST_NFS_WRITE_ROOT, eg.
+   KODI_TEST_NFS_ROOT=nfs://192.168.1.25/volume1/Media/KodiTest/
+   KODI_TEST_NFS_WRITE_ROOT=smb://MediaMaster/Media/KodiTest/
+ Each test works in a folder of its own below them, removed once it is done.
+ */
+class TestNfsListing : public Test
+{
+protected:
+  void SetUp() override
+  {
+    const char* const nfs{std::getenv("KODI_TEST_NFS_ROOT")};
+    const char* const write{std::getenv("KODI_TEST_NFS_WRITE_ROOT")};
+    if (!nfs || !write)
+      GTEST_SKIP() << "set KODI_TEST_NFS_ROOT and KODI_TEST_NFS_WRITE_ROOT to run against an NFS "
+                      "export";
+
+    const std::string name{::testing::UnitTest::GetInstance()->current_test_info()->name()};
+    m_nfs = URIUtils::AddFileToFolder(nfs, name);
+    URIUtils::AddSlashAtEnd(m_nfs);
+    m_write = URIUtils::AddFileToFolder(write, name);
+    URIUtils::AddSlashAtEnd(m_write);
+    RemoveTree(m_write);
+    ASSERT_TRUE(XFILE::CDirectory::Create(m_write));
+  }
+
+  void TearDown() override
+  {
+    if (!m_write.empty())
+      RemoveTree(m_write);
+  }
+
+  //! Removes a folder and all it holds, which CDirectory::RemoveRecursive() doesn't over every
+  //! protocol
+  static void RemoveTree(const std::string& folder)
+  {
+    CFileItemList items;
+    if (XFILE::CDirectory::GetDirectory(folder, items, "",
+                                        XFILE::DIR_FLAG_NO_FILE_DIRS | XFILE::DIR_FLAG_GET_HIDDEN |
+                                            XFILE::DIR_FLAG_BYPASS_CACHE))
+    {
+      for (const auto& item : items)
+      {
+        if (item->IsFolder())
+          RemoveTree(item->GetPath());
+        else
+          XFILE::CFile::Delete(item->GetPath());
+      }
+    }
+    XFILE::CDirectory::Remove(folder);
+  }
+
+  //! The modified time a listing of the test's folder over NFS gives \p name, 0 where it gives none
+  int64_t ListedTime(const std::string& name) const
+  {
+    CFileItemList items;
+    if (!XFILE::CDirectory::GetDirectory(
+            m_nfs, items, "", XFILE::DIR_FLAG_NO_FILE_DIRS | XFILE::DIR_FLAG_BYPASS_CACHE))
+      return 0;
+    for (const auto& item : items)
+    {
+      if (item->GetLabel() == name)
+        return item->GetProperty(XFILE::DIR_PROPERTY_STAT_MTIME).asInteger(0);
+    }
+    return 0;
+  }
+
+  //! The test's folder through NFS, which is listed, and through the protocol that writes to it
+  std::string m_nfs;
+  std::string m_write;
+};
+
+// A file added to a subfolder moves the subfolder's time in its parent's next listing, though the
+// parent's own time doesn't move. libnfs would give that listing from its cache, with the
+// subfolder's old time, where its directory cache is on.
+TEST_F(TestNfsListing, AListingGivesASubfoldersTimeAsTheServerHasItNow)
+{
+  ASSERT_TRUE(XFILE::CDirectory::Create(URIUtils::AddFileToFolder(m_write, "Folder/")));
+  const int64_t before{ListedTime("Folder")};
+  ASSERT_NE(0, before);
+
+  // The time listed has a second's resolution
+  std::this_thread::sleep_for(1100ms);
+  XFILE::CFile file;
+  ASSERT_TRUE(file.OpenForWrite(URIUtils::AddFileToFolder(m_write, "Folder/added.txt"), true));
+  file.Close();
+
+  EXPECT_GT(ListedTime("Folder"), before);
+}

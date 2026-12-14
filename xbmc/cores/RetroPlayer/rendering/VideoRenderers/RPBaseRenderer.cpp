@@ -10,6 +10,7 @@
 
 #include "cores/RetroPlayer/buffers/IRenderBuffer.h"
 #include "cores/RetroPlayer/buffers/IRenderBufferPool.h"
+#include "cores/RetroPlayer/rendering/RenderBezel.h"
 #include "cores/RetroPlayer/rendering/RenderContext.h"
 #include "cores/RetroPlayer/rendering/RenderUtils.h"
 #include "cores/RetroPlayer/shaders/IShaderPreset.h"
@@ -86,6 +87,29 @@ bool CRPBaseRenderer::IsVisible() const
   return m_renderFrameCount <= m_lastRender + VISIBLE_DURATION_FRAME_COUNT;
 }
 
+void CRPBaseRenderer::SetUsed()
+{
+  m_lastUse = m_renderFrameCount;
+  m_texturesReleased = false;
+}
+
+bool CRPBaseRenderer::IsUnused() const
+{
+  return m_renderFrameCount > m_lastUse + VISIBLE_DURATION_FRAME_COUNT;
+}
+
+void CRPBaseRenderer::ReleaseTextures()
+{
+  if (m_texturesReleased)
+    return;
+
+  Flush();
+  if (m_shaderPreset)
+    m_shaderPreset->ReleaseTextures();
+
+  m_texturesReleased = true;
+}
+
 IRenderBuffer* CRPBaseRenderer::GetRenderBuffer() const
 {
   if (m_renderBuffer != nullptr)
@@ -111,19 +135,34 @@ void CRPBaseRenderer::SetBuffer(IRenderBuffer* buffer)
   }
 }
 
+void CRPBaseRenderer::SetSpeed(double speed)
+{
+  if (m_shaderPreset)
+    m_shaderPreset->SetSpeed(speed);
+}
+
 void CRPBaseRenderer::RenderFrame(bool clear, uint8_t alpha)
 {
   m_lastRender = m_renderFrameCount;
+  m_bezelShown = false;
 
   if (!m_bConfigured || m_renderBuffer == nullptr)
     return;
 
   PreRender(clear);
   ManageRenderArea(*m_renderBuffer);
-  RenderInternal(clear, alpha);
+  RenderInternal(alpha);
   PostRender();
 
   m_renderBuffer->SetRendered(true);
+}
+
+void CRPBaseRenderer::UpdateRenderArea()
+{
+  m_bezelShown = false;
+
+  if (m_bConfigured && m_renderBuffer != nullptr)
+    ManageRenderArea(*m_renderBuffer);
 }
 
 void CRPBaseRenderer::Flush()
@@ -156,11 +195,6 @@ void CRPBaseRenderer::SetShaderPreset(const std::string& presetPath)
   }
 }
 
-void CRPBaseRenderer::SetPixels(const std::string& pixelPath)
-{
-  m_renderSettings.VideoSettings().SetPixels(pixelPath);
-}
-
 void CRPBaseRenderer::ManageRenderArea(const IRenderBuffer& renderBuffer)
 {
   // Get texture parameters
@@ -186,7 +220,7 @@ void CRPBaseRenderer::ManageRenderArea(const IRenderBuffer& renderBuffer)
   GetScreenDimensions(screenWidth, screenHeight, screenPixelRatio);
 
   // Get target rendering area for the game view window (including black bars)
-  const CRect viewRect = m_context.GetViewWindow();
+  CRect viewRect = m_context.GetViewWindow();
 
   // Calculate pixel ratio and zoom amount
   float pixelRatio = framePixelRatio;
@@ -198,12 +232,36 @@ void CRPBaseRenderer::ManageRenderArea(const IRenderBuffer& renderBuffer)
   CRect destRect;
   CRenderUtils::CalcNormalRenderRect(viewRect, sourceFrameRatio * pixelRatio, zoomAmount, destRect);
 
+  // A bezel's window stands in for the screen, so the stretch mode fits the
+  // game to the window the way it would otherwise fit it to the screen
+  if (!m_bezelWindow.IsEmpty())
+  {
+    float bezelPixelRatio = framePixelRatio;
+    float bezelZoomAmount = 1.0f;
+    CRenderUtils::CalculateStretchMode(stretchMode, rotationDegCCW, sourceWidth, sourceHeight,
+                                       m_bezelWindow.Width(), m_bezelWindow.Height(),
+                                       bezelPixelRatio, bezelZoomAmount);
+
+    CRect bezelDestRect;
+    CRenderUtils::CalcNormalRenderRect(m_bezelWindow, sourceFrameRatio * bezelPixelRatio,
+                                       bezelZoomAmount, bezelDestRect);
+
+    if (CRenderBezel::FramesGame(m_bezelWindow, bezelDestRect))
+    {
+      viewRect = m_bezelWindow;
+      pixelRatio = bezelPixelRatio;
+      zoomAmount = bezelZoomAmount;
+      destRect = bezelDestRect;
+      m_bezelShown = true;
+    }
+  }
+
   // Calculate destination rectangle size for the fullscreen game window (needed for video shaders)
   CRect fullDestRect;
   CRect viewPort;
   m_context.GetViewPort(viewPort);
 
-  if (viewPort == viewRect)
+  if (m_bezelShown || viewPort == viewRect)
   {
     fullDestRect = destRect;
   }
@@ -265,7 +323,7 @@ void CRPBaseRenderer::MarkDirty()
  * \brief Updates everything needed for video shaders (shader presets)
  * Needs to be called after m_renderBuffer has been set
  */
-void CRPBaseRenderer::Updateshaders()
+void CRPBaseRenderer::UpdateShaders()
 {
   if (m_bShadersNeedUpdate)
   {

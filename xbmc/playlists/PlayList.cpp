@@ -16,6 +16,7 @@
 #include "interfaces/AnnouncementManager.h"
 #include "music/MusicFileItemClassify.h"
 #include "music/tags/MusicInfoTag.h"
+#include "utils/ItemProperties.h"
 #include "utils/Random.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
@@ -43,15 +44,15 @@ CPlayList::CPlayList(Id id /* = PLAYLIST::TYPE_NONE */) : m_id(id)
   m_bWasPlayed = false;
 }
 
+// Temporary: maps the v14 playlist id to the events' playlist, until the playlist rewrite
+// announces its own changes.
 void CPlayList::AnnounceRemove(int pos)
 {
   if (m_id == Id::TYPE_NONE)
     return;
 
-  CVariant data;
-  data["playlistid"] = static_cast<int>(m_id);
-  data["position"] = pos;
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Playlist, "OnRemove", data);
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::PlaylistEvent{ANNOUNCEMENT::EVENT::PLAYLIST::Remove{TypeFromId(m_id), pos}});
 }
 
 void CPlayList::AnnounceClear()
@@ -59,9 +60,8 @@ void CPlayList::AnnounceClear()
   if (m_id == Id::TYPE_NONE)
     return;
 
-  CVariant data;
-  data["playlistid"] = static_cast<int>(m_id);
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Playlist, "OnClear", data);
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::PlaylistEvent{ANNOUNCEMENT::EVENT::PLAYLIST::Clear{TypeFromId(m_id)}});
 }
 
 void CPlayList::AnnounceAdd(const std::shared_ptr<CFileItem>& item, int pos)
@@ -69,10 +69,8 @@ void CPlayList::AnnounceAdd(const std::shared_ptr<CFileItem>& item, int pos)
   if (m_id == Id::TYPE_NONE)
     return;
 
-  CVariant data;
-  data["playlistid"] = static_cast<int>(m_id);
-  data["position"] = pos;
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Playlist, "OnAdd", item, data);
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::PlaylistEvent{ANNOUNCEMENT::EVENT::PLAYLIST::Add{TypeFromId(m_id), pos, item}});
 }
 
 void CPlayList::Add(const std::shared_ptr<CFileItem>& item, int iPosition, int iOrder)
@@ -93,7 +91,7 @@ void CPlayList::Add(const std::shared_ptr<CFileItem>& item, int iPosition, int i
     m_iPlayableItems++;
 
   // set 'IsPlayable' property - needed for properly handling plugin:// URLs
-  item->SetProperty("IsPlayable", true);
+  item->SetProperty(ITEM::PROPERTY::IS_PLAYABLE, true);
 
   // set 'BasePath' property - needed for properly handling browse for subtitles
   if (!item->HasProperty("BasePath"))
@@ -489,7 +487,7 @@ bool CPlayList::Expand(int position)
     (*playlist)[i]->SetPath(item->GetDynPath());
     // Only propagate parent's start offset if the loaded item doesn't already
     // have its own (e.g. a CUE sheet offset loaded from the playlist file).
-    if (!(*playlist)[i]->HasProperty("item_start"))
+    if (!(*playlist)[i]->HasProperty(ITEM::PROPERTY::ITEM_START))
       (*playlist)[i]->SetStartOffset(item->GetStartOffset());
     if (!(*playlist)[i]->HasProperty("BasePath"))
       (*playlist)[i]->SetProperty("BasePath", playlist->m_strBasePath);

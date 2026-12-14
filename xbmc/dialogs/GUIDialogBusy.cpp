@@ -9,11 +9,19 @@
 #include "GUIDialogBusy.h"
 
 #include "ServiceBroker.h"
+#include "application/Application.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
 #include "threads/IRunnable.h"
+#include "threads/SingleLock.h"
+#include "threads/SystemClock.h"
 #include "threads/Thread.h"
 #include "utils/log.h"
+#include "windowing/GraphicContext.h"
+#include "windowing/WinSystem.h"
+
+#include <algorithm>
+#include <optional>
 
 using namespace std::chrono_literals;
 
@@ -23,7 +31,7 @@ class CBusyWaiter : public CThread
   IRunnable *m_runnable;
 public:
   explicit CBusyWaiter(IRunnable *runnable) :
-  CThread(runnable, "waiting"), m_done(new CEvent()),  m_runnable(runnable) { }
+  CThread(runnable, "waiting"), m_done(std::make_shared<CEvent>()),  m_runnable(runnable) { }
 
   ~CBusyWaiter() override { StopThread(); }
 
@@ -71,11 +79,55 @@ bool CGUIDialogBusy::Wait(IRunnable *runnable, unsigned int displaytime, bool al
   return true;
 }
 
-bool CGUIDialogBusy::WaitOnEvent(CEvent &event, unsigned int displaytime /* = 100 */, bool allowCancel /* = true */)
+bool CGUIDialogBusy::WaitOnEvent(CEvent& event,
+                                 unsigned int displaytime /* = 100 */,
+                                 bool allowCancel /* = true */)
 {
-  bool cancelled = false;
-  if (!event.Wait(std::chrono::milliseconds(displaytime)))
+  return DoWaitOnEvent(event, displaytime, allowCancel, {}) == WaitResult::COMPLETED;
+}
+
+CGUIDialogBusy::WaitResult CGUIDialogBusy::WaitOnEventFor(CEvent& event,
+                                                          std::chrono::milliseconds timeout,
+                                                          unsigned int displaytime /* = 100 */,
+                                                          bool allowCancel /* = true */)
+{
+  return DoWaitOnEvent(event, displaytime, allowCancel, timeout);
+}
+
+CGUIDialogBusy::WaitResult CGUIDialogBusy::DoWaitOnEvent(
+    CEvent& event,
+    unsigned int displaytime,
+    bool allowCancel,
+    std::optional<std::chrono::milliseconds> timeout)
+{
+  XbmcThreads::EndTime<> deadline;
+  if (timeout)
+    deadline.Set(*timeout);
+
+  const auto initialWait{timeout ? std::min(std::chrono::milliseconds(displaytime), *timeout)
+                                 : std::chrono::milliseconds(displaytime)};
+
+  // Let the busy thread (e.g. a Python add-on) use GUI APIs while we wait.
+  const auto waitUnlocked = [&event](std::chrono::milliseconds duration)
   {
+    auto* winSystem = CServiceBroker::GetWinSystem();
+    if (!winSystem)
+      return event.Wait(duration);
+
+    CSingleExit exitGfx(winSystem->GetGfxContext());
+    CSingleExit exitFrameMove(g_application.GetFrameMoveGuard());
+    return event.Wait(duration);
+  };
+
+  bool cancelled = false;
+  bool timedout = false;
+  if (!waitUnlocked(initialWait))
+  {
+    // Nothing below can change the answer once the deadline has passed, and the dialog is not
+    // worth looking up to abandon it.
+    if (timeout && deadline.IsTimePast())
+      return WaitResult::TIMED_OUT;
+
     auto* dialog = static_cast<CGUIDialogBusy*>(
         CServiceBroker::GetGUI()->GetWindowManager().GetWindow(WINDOW_DIALOG_BUSY));
     if (dialog)
@@ -86,13 +138,18 @@ bool CGUIDialogBusy::WaitOnEvent(CEvent &event, unsigned int displaytime /* = 10
         dialog->Open();
       }
 
-      while (!event.Wait(1ms))
+      while (!waitUnlocked(1ms))
       {
         if (level == dialog->m_waiters)
           dialog->ProcessRenderLoop(false);
         if (allowCancel && dialog->m_cancelled)
         {
           cancelled = true;
+          break;
+        }
+        if (timeout && deadline.IsTimePast())
+        {
+          timedout = true;
           break;
         }
       }
@@ -103,8 +160,14 @@ bool CGUIDialogBusy::WaitOnEvent(CEvent &event, unsigned int displaytime /* = 10
         dialog->ProcessRenderLoop(false); // Force repaint.
       }
     }
+    else if (timeout)
+    {
+      timedout = !event.Wait(deadline.GetTimeLeft());
+    }
   }
-  return !cancelled;
+  if (cancelled)
+    return WaitResult::CANCELLED;
+  return timedout ? WaitResult::TIMED_OUT : WaitResult::COMPLETED;
 }
 
 CGUIDialogBusy::CGUIDialogBusy(void)

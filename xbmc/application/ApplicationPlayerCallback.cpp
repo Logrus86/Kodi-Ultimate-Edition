@@ -14,8 +14,10 @@
 #include "ServiceBroker.h"
 #include "URL.h"
 #include "application/ApplicationComponents.h"
+#include "application/ApplicationContentGeometry.h"
 #include "application/ApplicationPlayer.h"
 #include "application/ApplicationStackHelper.h"
+#include "cores/VideoPlayer/LiveGeometryMonitor.h"
 #ifdef HAVE_LIBBLURAY
 #include "filesystem/BlurayDirectory.h"
 #endif
@@ -32,6 +34,7 @@
 #include "settings/MediaSettings.h"
 #include "settings/SettingsComponent.h"
 #include "storage/MediaManager.h"
+#include "utils/ItemProperties.h"
 #include "utils/SaveFileStateJob.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
@@ -39,6 +42,9 @@
 #include "video/VideoDatabase.h"
 #include "video/VideoFileItemClassify.h"
 #include "video/VideoInfoTag.h"
+#include "video/VideoLibrary.h"
+#include "video/VideoUtils.h"
+#include "video/geometry/ContentGeometryRecord.h"
 
 #include <chrono>
 #include <memory>
@@ -50,11 +56,13 @@ void CApplicationPlayerCallback::OnPlayBackEnded()
 {
   CLog::LogF(LOGDEBUG, "call");
 
+  CServiceBroker::GetAppComponents().GetComponent<CApplicationContentGeometry>()->Clear();
+
   CGUIMessage msg(GUI_MSG_PLAYBACK_ENDED, 0, 0);
   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
 }
 
-namespace
+namespace KODI::APPLICATION
 {
 bool ShouldUpdateStreamDetails(const CFileItem& file)
 {
@@ -63,13 +71,17 @@ bool ShouldUpdateStreamDetails(const CFileItem& file)
                             URIUtils::IsBlurayMenuPath(file.GetDynPath()) ||
                             NETWORK::IsInternetStream(file)};
 
+  // A library item from an add-on can't be probed when scanned, as its file is the add-on's url
+  const bool isAddonLibraryItem{file.HasVideoInfoTag() && file.GetVideoInfoTag()->m_iDbId > 0 &&
+                                URIUtils::IsPlugin(file.GetVideoInfoTag()->m_strFileNameAndPath)};
+
   // Stream details may be already set from a previous playback or nfo
   const bool hasNoStreamDetails{!file.HasVideoInfoTag() ||
                                 !file.GetVideoInfoTag()->HasStreamDetails()};
 
-  return hasNoStreamDetails && isDiscOrStream;
+  return hasNoStreamDetails && (isDiscOrStream || isAddonLibraryItem);
 }
-} // namespace
+} // namespace KODI::APPLICATION
 
 void CApplicationPlayerCallback::OnPlayBackStarted(const CFileItem& file)
 {
@@ -77,7 +89,7 @@ void CApplicationPlayerCallback::OnPlayBackStarted(const CFileItem& file)
   std::shared_ptr<CFileItem> itemCurrentFile;
 
   // check if VideoPlayer should set file item stream details from its current streams
-  if (ShouldUpdateStreamDetails(file))
+  if (APPLICATION::ShouldUpdateStreamDetails(file))
   {
     auto& components = CServiceBroker::GetAppComponents();
     const auto appPlayer = components.GetComponent<CApplicationPlayer>();
@@ -136,16 +148,14 @@ void UpdateRemovableBlurayPath(CFileItem& fileItem, bool updateStreamDetails)
       {
 #ifdef HAS_OPTICAL_DRIVE
         // Played through Video->Files or Movie/TV Shows etc..
-        // Only check if system supports optical (physical/mounted) drives
-        ::UTILS::DISCS::DiscInfo info{
-            CServiceBroker::GetMediaManager().GetDiscInfo(fileUrl.GetHostName())};
-        if (!info.empty() && info.type == ::UTILS::DISCS::DiscType::BLURAY)
-        {
-          url.Parse(CServiceBroker::GetMediaManager().GetDiskUniqueId(fileUrl.GetHostName()));
-        }
+        // GetDiskUniqueId() returns a bluray://... URL for physical Blu-ray media; it may return
+        // an empty string (or a non-bluray URL) for other media / failure cases.
+        url.Parse(CServiceBroker::GetMediaManager().GetDiskUniqueId(fileUrl.GetHostName()));
+        if (!url.IsProtocol("bluray")) // Not a bluray (ie. a DVD or CD)
+          url.Reset();
 #endif
       }
-      // Will be empty if not a physical/mounted disc (ie. an ISO file)
+      // Will be empty if not a physical/mounted disc (ie. a mounted ISO file)
       if (!url.Get().empty())
       {
         url.SetFileName(fileUrl.GetFileName());
@@ -191,7 +201,10 @@ void ConvertRelativeStackTimesToAbsolute(
   bookmark.totalTimeInSeconds =
       static_cast<double>(stackHelper->GetStackTotalTime().count()) / 1000.0;
 }
+} // namespace
 
+namespace KODI::APPLICATION
+{
 bool UpdateDiscStackBookmark(CBookmark& bookmark,
                              const CFileItem& file,
                              const std::shared_ptr<CApplicationStackHelper>& stackHelper)
@@ -199,24 +212,10 @@ bool UpdateDiscStackBookmark(CBookmark& bookmark,
   const std::shared_ptr<CAdvancedSettings> advancedSettings{
       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()};
 
-  // Define finished as all parts have been played to end and overall stack has been played to within
-  // videoIgnorePercentAtEnd of the end (if defined)
-  const bool finished{
-      [&]
-      {
-        if (!stackHelper->IsPlayingLastStackPart())
-          return false; // Not finished if not playing last part
-        if (!stackHelper->IsSeekingParts() &&
-            !file.GetProperty("stopped_before_end").asBoolean(false))
-          return true; // For disc stacks, if not flagged then we have not stopped early (decision made in InputStream unless seeking cross-parts)
-        if (WithinPercentOfEnd(bookmark, advancedSettings->m_videoIgnorePercentAtEnd))
-          return true; // Within videoIgnorePercentAtEnd of the end so consider watched
-        return false;
-      }()};
-
-  const bool currentPartFinished{!file.GetProperty("stopped_before_end").asBoolean(false)};
+  const bool currentPartFinished{
+      !file.GetProperty(ITEM::PROPERTY::STOPPED_BEFORE_END).asBoolean(false)};
   const bool allStackPartsPlayed{stackHelper->IsPlayingLastStackPart()};
-  const bool noMainTitle{file.GetProperty("no_main_title").asBoolean(false)};
+  const bool noMainTitle{file.GetProperty(ITEM::PROPERTY::NO_MAIN_TITLE).asBoolean(false)};
 
   bookmark.partNumber = stackHelper->GetStackPartNumber(file);
   stackHelper->SetCurrentPartFinished(currentPartFinished);
@@ -240,7 +239,12 @@ bool UpdateDiscStackBookmark(CBookmark& bookmark,
     }
     else
     {
-      if (finished)
+      if (stackHelper->IsSeekingParts())
+      {
+        // Left for another part rather than ended, so keep the position in this one
+        ConvertRelativeStackTimesToAbsolute(bookmark, file, stackHelper);
+      }
+      else if (allStackPartsPlayed)
       {
         // Finished entire stack
         bookmark.timeInSeconds = -1.0;
@@ -266,12 +270,40 @@ bool UpdateDiscStackBookmark(CBookmark& bookmark,
     else if (stackHelper->GetCurrentPartNumber() == 0 &&
              bookmark.timeInSeconds < advancedSettings->m_videoIgnoreSecondsAtStart)
       bookmark.timeInSeconds = 0.0;
+    else if (bookmark.partNumber > 0 && bookmark.partNumber >= stackHelper->GetKnownStackParts())
+    {
+      // Part played out of order has no start time in the stack, so keep the time relative to the
+      // part with the player state needed to restore it. Resume from its start if barely played.
+      if (bookmark.timeInSeconds < advancedSettings->m_videoIgnoreSecondsAtStart ||
+          bookmark.playerState.empty())
+      {
+        bookmark.timeInSeconds = bookmark.partNumber;
+        bookmark.totalTimeInSeconds = stackHelper->GetTotalPartNumbers();
+        bookmark.playerState = VIDEO::UTILS::MakeNextPartPlayerState(bookmark.partNumber, "");
+      }
+      else
+      {
+        bookmark.playerState =
+            VIDEO::UTILS::MakeNextPartPlayerState(bookmark.partNumber, bookmark.playerState);
+      }
+    }
     else
       ConvertRelativeStackTimesToAbsolute(bookmark, file, stackHelper);
   }
   return true;
 }
 
+bool IsPartlyTimedDiscStack(const CFileItem& file,
+                            const std::shared_ptr<CApplicationStackHelper>& stackHelper)
+{
+  // Disc stack parts are only timed once played in order, and the stack total time covers those
+  return stackHelper->GetStack(file) != nullptr && stackHelper->WasPlayingDiscStack() &&
+         stackHelper->GetKnownStackParts() < stackHelper->GetTotalPartNumbers();
+}
+} // namespace KODI::APPLICATION
+
+namespace
+{
 bool IsFinished(double timeInSeconds, double totalTimeInSeconds)
 {
   // If the total time is unknown then we can't determine if finished
@@ -297,7 +329,7 @@ void UpdateStackAndItem(const CFileItem& file,
   {
     stackHelper->UpdateDiscStackAndTimes(file);
 
-    if (file.GetProperty("update_stream_details").asBoolean(false))
+    if (file.GetProperty(ITEM::PROPERTY::UPDATE_STREAM_DETAILS).asBoolean(false))
     {
       fileItem.GetVideoInfoTag()->m_streamDetails =
           file.GetVideoInfoTag()->m_streamDetails; // Update streamdetails
@@ -306,18 +338,17 @@ void UpdateStackAndItem(const CFileItem& file,
     const std::string oldStackPath{stackHelper->GetOldStackDynPath()};
     if (!oldStackPath.empty())
     {
-      fileItem.SetProperty("new_stack_path", true);
+      fileItem.SetProperty(ITEM::PROPERTY::NEW_STACK_PATH, true);
       fileItem.SetProperty("old_stack_path", oldStackPath);
     }
 
     // Also update video info tag with total time of the stack (as this is read for the library display)
-    fileItem.GetVideoInfoTag()->m_streamDetails.SetVideoDuration(
-        0, static_cast<int>(
-               std::chrono::duration_cast<std::chrono::seconds>(stackHelper->GetStackTotalTime())
-                   .count()));
+    fileItem.GetVideoInfoTag()->m_streamDetails.SetAllVideoDurations(static_cast<int>(
+        std::chrono::duration_cast<std::chrono::seconds>(stackHelper->GetStackTotalTime())
+            .count()));
 
     // Update bookmark
-    if (!UpdateDiscStackBookmark(bookmark, file, stackHelper))
+    if (!APPLICATION::UpdateDiscStackBookmark(bookmark, file, stackHelper))
       fileItem.GetVideoInfoTag()
           ->m_streamDetails.Reset(); // Don't save streamdetails as nothing played
   }
@@ -330,10 +361,15 @@ void UpdateStackAndItem(const CFileItem& file,
   }
 }
 
-bool UpdatePlayCount(const CFileItem& fileItem, const CBookmark& bookmark)
+bool UpdatePlayCount(const CFileItem& fileItem, const CBookmark& bookmark, bool partlyTimedStack)
 {
   if (bookmark.timeInSeconds < 0.0)
     return true; // Finished
+
+  // Neither a next part bookmark's time nor a time in a partly timed stack is progress through
+  // the whole stack
+  if (partlyTimedStack || VIDEO::UTILS::GetNextPartFromBookmark(bookmark))
+    return false;
 
   const auto advancedSettings{CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()};
   const float percent{static_cast<float>(bookmark.timeInSeconds / bookmark.totalTimeInSeconds) *
@@ -365,6 +401,8 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
   if (bookmark.timeInSeconds == 0.0)
     return;
 
+  bool partlyTimedStack{false};
+
   if (VIDEO::IsVideo(fileItem))
   {
 #ifdef HAVE_LIBBLURAY
@@ -374,21 +412,32 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
     // otherwise if played through Video->Files we need to retrieve the removable:// path
     // We need to update DynPath with the removable:// path (for the database), keeping the playlist
     // Also flag if we need to update stream details from the played file
-    UpdateRemovableBlurayPath(fileItem, file.GetProperty("update_stream_details").asBoolean(false));
+    UpdateRemovableBlurayPath(
+        fileItem, file.GetProperty(ITEM::PROPERTY::UPDATE_STREAM_DETAILS).asBoolean(false));
 #endif
 
     // Update the stack
     if (stackHelper->GetStack(file) != nullptr)
+    {
+      partlyTimedStack = APPLICATION::IsPartlyTimedDiscStack(file, stackHelper);
       UpdateStackAndItem(file, fileItem, bookmark, stackHelper);
-
-    if (WithinPercentOfEnd(bookmark, advancedSettings->m_videoIgnorePercentAtEnd) ||
-        IsFinished(bookmark.timeInSeconds, bookmark.totalTimeInSeconds))
-    {
-      bookmark.timeInSeconds = -1.0; // Finished (bookmark cleared)
     }
-    else if (bookmark.timeInSeconds < advancedSettings->m_videoIgnoreSecondsAtStart)
+
+    // Time based checks don't apply once finished, or to a next part bookmark (counts parts
+    // rather than seconds)
+    if (bookmark.timeInSeconds >= 0.0 && !VIDEO::UTILS::GetNextPartFromBookmark(bookmark))
     {
-      bookmark.timeInSeconds = 0.0; // Not played enough to bookmark (bookmark cleared)
+      // The end of a partly timed stack isn't known
+      if (!partlyTimedStack &&
+          (WithinPercentOfEnd(bookmark, advancedSettings->m_videoIgnorePercentAtEnd) ||
+           IsFinished(bookmark.timeInSeconds, bookmark.totalTimeInSeconds)))
+      {
+        bookmark.timeInSeconds = -1.0; // Finished (bookmark cleared)
+      }
+      else if (bookmark.timeInSeconds < advancedSettings->m_videoIgnoreSecondsAtStart)
+      {
+        bookmark.timeInSeconds = 0.0; // Not played enough to bookmark (bookmark cleared)
+      }
     }
   }
   else if (MUSIC::IsAudio(fileItem))
@@ -404,7 +453,8 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
           ->GetCurrentProfile()
           .canWriteDatabases())
   {
-    CSaveFileState::DoWork(fileItem, bookmark, UpdatePlayCount(fileItem, bookmark));
+    CSaveFileState::DoWork(fileItem, bookmark,
+                           UpdatePlayCount(fileItem, bookmark, partlyTimedStack));
 
     if (VIDEO::IsVideo(fileItem))
       stackHelper->SetStackFileIds(fileItem.GetVideoInfoTag()->m_iFileId);
@@ -434,6 +484,8 @@ void CApplicationPlayerCallback::OnPlayBackResumed()
 void CApplicationPlayerCallback::OnPlayBackStopped()
 {
   CLog::LogF(LOGDEBUG, "call");
+
+  CServiceBroker::GetAppComponents().GetComponent<CApplicationContentGeometry>()->Clear();
 
   CGUIMessage msg(GUI_MSG_PLAYBACK_STOPPED, 0, 0);
   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
@@ -496,6 +548,8 @@ void CApplicationPlayerCallback::OnAVChange()
 
   CServiceBroker::GetGUI()->GetStereoscopicsManager().OnStreamChange();
 
+  CServiceBroker::GetAppComponents().GetComponent<CApplicationContentGeometry>()->Refresh();
+
   CGUIMessage msg(GUI_MSG_PLAYBACK_AVCHANGE, 0, 0);
   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
 }
@@ -504,8 +558,20 @@ void CApplicationPlayerCallback::OnAVStarted(const CFileItem& file)
 {
   CLog::LogF(LOGDEBUG, "call");
 
+  CServiceBroker::GetAppComponents().GetComponent<CApplicationContentGeometry>()->Refresh();
+
   CGUIMessage msg(GUI_MSG_PLAYBACK_AVSTARTED, 0, 0);
   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
+}
+
+void CApplicationPlayerCallback::OnContentGeometryChanged(const LiveGeometryUpdate& update)
+{
+  const auto geometry =
+      CServiceBroker::GetAppComponents().GetComponent<CApplicationContentGeometry>();
+  if (update.clear)
+    geometry->ClearLive();
+  else
+    geometry->SetLive(update.rect, update.varies, update.frameCorrection, update.pixelRatio);
 }
 
 void CApplicationPlayerCallback::RequestVideoSettings(const CFileItem& fileItem)
@@ -524,6 +590,11 @@ void CApplicationPlayerCallback::RequestVideoSettings(const CFileItem& fileItem)
     const auto appPlayer = components.GetComponent<CApplicationPlayer>();
     appPlayer->SetVideoSettings(vs);
 
+    const VIDEO::GEOMETRY::ContentGeometryLookup cached{
+        dbs.GetContentGeometryOfFile(dbs.GetFileId(fileItem), fileItem.GetDynPath())};
+
+    components.GetComponent<CApplicationContentGeometry>()->SetFileInputs(cached);
+
     dbs.Close();
   }
 }
@@ -531,17 +602,12 @@ void CApplicationPlayerCallback::RequestVideoSettings(const CFileItem& fileItem)
 void CApplicationPlayerCallback::StoreVideoSettings(const CFileItem& fileItem,
                                                     const CVideoSettings& vs)
 {
-  CVideoDatabase dbs;
-  if (dbs.Open())
+  if (vs != CMediaSettings::GetInstance().GetDefaultVideoSettings())
   {
-    if (vs != CMediaSettings::GetInstance().GetDefaultVideoSettings())
-    {
-      dbs.SetVideoSettings(fileItem, vs);
-    }
-    else
-    {
-      dbs.EraseVideoSettings(fileItem);
-    }
-    dbs.Close();
+    VIDEO::LIBRARY::SetVideoSettings(fileItem, vs);
+  }
+  else
+  {
+    VIDEO::LIBRARY::EraseVideoSettings(fileItem);
   }
 }

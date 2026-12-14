@@ -27,14 +27,15 @@ NATIVE_ARCH_DEFINES=@NATIVE_ARCH_DEFINES@
 TARGET_PLATFORM=@target_platform@
 RENDER_SYSTEM=@app_rendersystem@
 SHA512SUM=@SHA512SUM@
-SHA256SUM=@SHA256SUM@
 SHASUM=@SHASUM@
-HASH_TOOL_FLAGS=-c --status
+
+ifeq ($(findstring apple-darwin,@use_host@),apple-darwin)
+  APPLE_DEPLOYMENT_TARGET=@target_minver@
+endif
 
 HAS_ZLIB=@has_zlib@
 NEED_LIBICONV=@need_libiconv@
 LINK_ICONV=@link_iconv@
-ENABLE_GPLV3=@use_gplv3@
 
 BASE_URL=https://mirrors.kodi.tv/build-deps/sources
 ifneq ($(KODI_MIRROR),)
@@ -42,8 +43,8 @@ BASE_URL=$(KODI_MIRROR)/build-deps/sources
 endif
 RETRIEVE_TOOL_FLAGS=-LsS --create-dirs --retry 10 --retry-connrefused -o
 ARCHIVE_TOOL_FLAGS=--strip-components=1 -xf
-CONFIG_SUB=@prefix@/@tool_dir@/share/automake-1.18/config.sub
-CONFIG_GUESS=@prefix@/@tool_dir@/share/automake-1.18/config.guess
+CONFIG_SUB=@prefix@/@tool_dir@/share/automake-1.20/config.sub
+CONFIG_GUESS=@prefix@/@tool_dir@/share/automake-1.20/config.guess
 
 USE_CCACHE=@use_ccache@
 
@@ -70,7 +71,7 @@ CFLAGS=@platform_cflags@ @platform_includes@ -isystem @prefix@/@deps_dir@/includ
 LDFLAGS=-L@prefix@/@deps_dir@/lib @platform_ldflags@
 ASFLAGS=@platform_asflags@
 CXXFLAGS=@platform_cxxflags@ @platform_includes@ -isystem @prefix@/@deps_dir@/include
-CPPFLAGS=@platform_cflags@ @platform_includes@ -isystem @prefix@/@deps_dir@/include
+CPPFLAGS=@platform_cppflags@ @platform_includes@ -isystem @prefix@/@deps_dir@/include
 # set configured FFmpeg configure options
 FFMPEG_CONFIGURE_OPTIONS=@ffmpeg_options@
 

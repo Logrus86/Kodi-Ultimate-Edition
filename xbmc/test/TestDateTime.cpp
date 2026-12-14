@@ -6,14 +6,17 @@
  *  See LICENSES/README.md for more information.
  */
 
-#include "LangInfo.h"
 #include "ServiceBroker.h"
 #include "XBDateTime.h"
 #include "interfaces/legacy/ModuleXbmc.h" //Needed to test getRegion()
+#include "language/LangInfo.h"
+#include "language/LanguageLoader.h"
 #include "resources/LocalizeStrings.h"
 #include "resources/ResourcesComponent.h"
+#include "utils/XTimeUtils.h"
 
 #include <array>
+#include <cstdint>
 #include <iostream>
 
 #include <gtest/gtest.h>
@@ -163,8 +166,7 @@ TEST_F(TestDateTime, MonthStringToMonthNum)
   }
 }
 
-// this method is broken as SetFromDBDate() will return true
-TEST_F(TestDateTime, DISABLED_SetFromDateString)
+TEST_F(TestDateTime, SetFromDateString)
 {
   CDateTime dateTime;
   EXPECT_TRUE(dateTime.SetFromDateString("tuesday may 14, 1991"));
@@ -193,14 +195,11 @@ TEST_F(TestDateTime, SetFromDBDate)
   EXPECT_EQ(dateTime.GetDay(), 2);
 }
 
-// disabled on osx and freebsd as their mktime functions
-// don't work for dates before 1900
-#if defined(TARGET_DARWIN_OSX) || defined(TARGET_FREEBSD)
-TEST_F(TestDateTime, DISABLED_SetFromDBTime)
-#else
 TEST_F(TestDateTime, SetFromDBTime)
-#endif
 {
+#if defined(TARGET_DARWIN_OSX) || defined(TARGET_FREEBSD)
+  GTEST_SKIP() << "mktime does not handle dates before 1900 on this platform";
+#endif
   CDateTime dateTime1;
   EXPECT_TRUE(dateTime1.SetFromDBTime("12:34"));
   EXPECT_EQ(dateTime1.GetHour(), 12);
@@ -262,6 +261,28 @@ TEST_F(TestDateTime, SetFromW3CDateTime)
   EXPECT_EQ(dateTime2.GetHour(), 13);
   EXPECT_EQ(dateTime2.GetMinute(), 15);
   EXPECT_EQ(dateTime2.GetSecond(), 30);
+}
+
+TEST_F(TestDateTime, SetFromW3CDateInvalid)
+{
+  CDateTime dateTime;
+  EXPECT_FALSE(dateTime.SetFromW3CDate("not a date"));
+  EXPECT_FALSE(dateTime.IsValid());
+  EXPECT_FALSE(dateTime.SetFromW3CDate("1994-13-05"));
+  EXPECT_FALSE(dateTime.SetFromW3CDate("1994-11-32"));
+  EXPECT_FALSE(dateTime.SetFromW3CDate("0000-11-05"));
+}
+
+TEST_F(TestDateTime, SetFromW3CDateTimeInvalid)
+{
+  CDateTime dateTime;
+  EXPECT_FALSE(dateTime.SetFromW3CDateTime("not a date"));
+  EXPECT_FALSE(dateTime.IsValid());
+  EXPECT_FALSE(dateTime.SetFromW3CDateTime("1994-13-05T13:15:30Z"));
+  EXPECT_FALSE(dateTime.SetFromW3CDateTime("1994-11-32T13:15:30Z"));
+  EXPECT_FALSE(dateTime.SetFromW3CDateTime("1994-11-05T24:15:30Z"));
+  EXPECT_FALSE(dateTime.SetFromW3CDateTime("1994-11-05T13:61:30Z"));
+  EXPECT_FALSE(dateTime.SetFromW3CDateTime("1994-11-05T13:15:61Z"));
 }
 
 TEST_F(TestDateTime, SetFromUTCDateTime)
@@ -326,9 +347,6 @@ TEST_F(TestDateTime, SetDateTime)
   EXPECT_EQ(dateTime2.GetMinute(), 0);
   EXPECT_EQ(dateTime2.GetSecond(), 0);
 
-// disabled on osx and freebsd as their mktime functions
-// don't work for dates before 1900
-#if !defined(TARGET_DARWIN_OSX) && !defined(TARGET_FREEBSD)
   CDateTime dateTime3;
   EXPECT_TRUE(dateTime3.SetTime(12, 34, 56));
   EXPECT_EQ(dateTime3.GetYear(), 1601);
@@ -337,7 +355,19 @@ TEST_F(TestDateTime, SetDateTime)
   EXPECT_EQ(dateTime3.GetHour(), 12);
   EXPECT_EQ(dateTime3.GetMinute(), 34);
   EXPECT_EQ(dateTime3.GetSecond(), 56);
-#endif
+}
+
+TEST_F(TestDateTime, SetDateTimeOutsideA32BitTimeT)
+{
+  CDateTime dateTime;
+
+  EXPECT_TRUE(dateTime.SetDateTime(1895, 12, 28, 12, 34, 56));
+  EXPECT_EQ("1895-12-28 12:34:56", dateTime.GetAsDBDateTime());
+  EXPECT_EQ(6, dateTime.GetDayOfWeek());
+
+  EXPECT_TRUE(dateTime.SetDateTime(2040, 6, 1, 0, 0, 0));
+  EXPECT_EQ("2040-06-01 00:00:00", dateTime.GetAsDBDateTime());
+  EXPECT_EQ(5, dateTime.GetDayOfWeek());
 }
 
 TEST_F(TestDateTime, GetAsStrings)
@@ -378,6 +408,7 @@ TEST_F(TestDateTime, GetAsStringsWithBias)
 
 TEST_F(TestDateTime, GetAsLocalized)
 {
+  auto& langInfo{CServiceBroker::GetResourcesComponent().GetLangInfo()};
   // short date formats using "/"
   // "DD/MM/YYYY",
   // "MM/DD/YYYY",
@@ -412,14 +443,14 @@ TEST_F(TestDateTime, GetAsLocalized)
   // "YYYY. MMMM. D"
 
   ASSERT_TRUE(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Load(
-      g_langInfo.GetLanguagePath(), "resource.language.en_gb"));
+      KODI::LANGUAGE::CLanguageLoader::GetLanguagePath(), "resource.language.en_gb"));
 
   // 24 hour clock must be set before time format
-  g_langInfo.Set24HourClock(false);
-  g_langInfo.SetTimeFormat("hh:mm:ss");
+  langInfo.Set24HourClock(false);
+  langInfo.SetTimeFormat("hh:mm:ss");
 
-  g_langInfo.SetShortDateFormat("MM/DD/YYYY");
-  g_langInfo.SetLongDateFormat("DDDD, DD MMMM YYYY");
+  langInfo.SetShortDateFormat("MM/DD/YYYY");
+  langInfo.SetLongDateFormat("DDDD, DD MMMM YYYY");
 
   CDateTime dateTime1;
   dateTime1.SetDateTime(1991, 05, 14, 12, 34, 56);
@@ -487,8 +518,8 @@ TEST_F(TestDateTime, GetAsLocalized)
   CDateTime dateTime3;
   dateTime3.SetDateTime(1991, 05, 9, 12, 34, 56); //Need a single digit date
 
-  g_langInfo.SetShortDateFormat("DD-mmm-YY");
-  g_langInfo.SetLongDateFormat("ddd, D MMMM YYYY");
+  langInfo.SetShortDateFormat("DD-mmm-YY");
+  langInfo.SetLongDateFormat("ddd, D MMMM YYYY");
 
   //Actual formatted date
   //Test short month name and 2 digit year.
@@ -511,8 +542,8 @@ TEST_F(TestDateTime, GetAsLocalized)
       dateTime4.GetAsLocalizedDate(std::string("D-M-YY"), CDateTime::ReturnFormat::CHOICE_YES),
       "%-d-%-m-%y");
 
-  g_langInfo.SetShortDateFormat("D/M/YY");
-  g_langInfo.SetLongDateFormat("ddd, D MMMM YYYY");
+  langInfo.SetShortDateFormat("D/M/YY");
+  langInfo.SetLongDateFormat("ddd, D MMMM YYYY");
 
   //Test getRegion() here because it is directly reliant on GetAsLocalizedDate()
   //and the windows-specific formatting happens in getRegion().
@@ -550,11 +581,11 @@ TEST_F(TestDateTime, GetAsLocalized)
 
 
   // 24 hour clock must be set before time format
-  g_langInfo.Set24HourClock(true);
-  g_langInfo.SetTimeFormat("h:m:s");
+  langInfo.Set24HourClock(true);
+  langInfo.SetTimeFormat("h:m:s");
 
-  g_langInfo.SetShortDateFormat("YYYY-M-D");
-  g_langInfo.SetLongDateFormat("DDDD, MMMM D, YYYY");
+  langInfo.SetShortDateFormat("YYYY-M-D");
+  langInfo.SetLongDateFormat("DDDD, MMMM D, YYYY");
 
   CDateTime dateTime2;
   dateTime2.SetDateTime(2020, 2, 3, 4, 5, 6);
@@ -648,6 +679,41 @@ TEST_F(TestDateTime, GetAsTime)
   EXPECT_TRUE(dateTime == time);
 }
 
+TEST_F(TestDateTime, SecondsSinceEpoch)
+{
+  // 2200-01-01 00:00:00 UTC, past the unsigned 32-bit ceiling of 2106-02-07
+  constexpr int64_t seconds{7258118400};
+
+  const CDateTime dateTime{CDateTime::FromSecondsSinceEpoch(seconds)};
+
+  EXPECT_TRUE(dateTime.IsValid());
+  EXPECT_EQ(seconds, dateTime.GetAsSecondsSinceEpoch());
+  EXPECT_EQ("2200-01-01 00:00:00", dateTime.GetAsDBDateTime());
+}
+
+TEST_F(TestDateTime, SecondsSinceEpochOutOfRange)
+{
+  // a count read out of a database column can be anything, and one this size overflows the
+  // conversion rather than naming a time
+  EXPECT_FALSE(CDateTime::FromSecondsSinceEpoch(9000000000000000000).IsValid());
+  EXPECT_FALSE(CDateTime::FromSecondsSinceEpoch(-9000000000000000000).IsValid());
+
+  // the ends of the range the conversion does hold
+  EXPECT_TRUE(CDateTime::FromSecondsSinceEpoch(-11644473600).IsValid());
+  EXPECT_TRUE(CDateTime::FromSecondsSinceEpoch(910692730085).IsValid());
+}
+
+TEST_F(TestDateTime, SecondsSinceEpochBeforeTheEpoch)
+{
+  constexpr int64_t seconds{-2208988800}; // 1900-01-01 00:00:00 UTC
+
+  const CDateTime dateTime{CDateTime::FromSecondsSinceEpoch(seconds)};
+
+  EXPECT_TRUE(dateTime.IsValid());
+  EXPECT_EQ(seconds, dateTime.GetAsSecondsSinceEpoch());
+  EXPECT_EQ("1900-01-01 00:00:00", dateTime.GetAsDBDateTime());
+}
+
 TEST_F(TestDateTime, GetAsTm)
 {
   {
@@ -680,6 +746,16 @@ TEST_F(TestDateTime, GetAsTimeStamp)
   dateTime += dateTime.GetTimezoneBias();
 
   EXPECT_TRUE(dateTime == fileTime);
+}
+
+TEST_F(TestDateTime, GetTimezoneBiasBefore1970)
+{
+  KODI::TIME::SystemTime time{};
+  time.year = 1969;
+  time.month = 12;
+  time.day = 31;
+
+  EXPECT_TRUE(std::get<0>(KODI::TIME::GetTimezoneBias(time)));
 }
 
 TEST_F(TestDateTime, GetAsUTCDateTime)

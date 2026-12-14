@@ -10,6 +10,7 @@
 
 #include "guilib/GUIDialog.h"
 #include "guilib/GUIKeyboard.h"
+#include "threads/Thread.h"
 
 #include <atomic>
 #include <memory>
@@ -18,6 +19,8 @@ class CGUIDialogKeyboardTouch : public CGUIDialog, public CGUIKeyboard, public C
 {
 public:
   CGUIDialogKeyboardTouch();
+  ~CGUIDialogKeyboardTouch() override;
+  bool OnMessage(CGUIMessage& message) override;
   bool ShowAndGetInput(char_callback_t pCallback, const std::string &initialString, std::string &typedString, const std::string &heading, bool bHiddenInput) override;
   bool SetTextToKeyboard(const std::string &text, bool closeKeyboard = false) override;
   void Cancel() override;
@@ -26,7 +29,9 @@ public:
 protected:
   void OnInitWindow() override;
   using CGUIControlGroup::Process;
+  void DoProcess(unsigned int currentTime, CDirtyRegionList& dirtyregions) override;
   void Process() override;
+  void Render() override;
 
   char_callback_t m_pCharCallback;
   std::string m_initialString;
@@ -35,6 +40,7 @@ protected:
   bool m_bHiddenInput;
 
   std::unique_ptr<CGUIKeyboard> m_keyboard;
-  std::atomic_bool m_active;
+  //! Set while our thread may be in the native keyboard
+  std::atomic_bool m_inputPending{false};
   bool m_confirmed;
 };

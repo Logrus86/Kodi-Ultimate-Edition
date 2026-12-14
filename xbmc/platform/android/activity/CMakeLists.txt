@@ -1,12 +1,14 @@
 set(SOURCES android_main.cpp
             AndroidJoyStick.cpp
             AndroidKey.cpp
+            AndroidKeyboard.cpp
             AndroidMouse.cpp
             AndroidTouch.cpp
             EventLoop.cpp
             JNIMainActivity.cpp
             JNIXBMCMainView.cpp
             JNIXBMCMediaSession.cpp
+            JNIXBMCNativeKeyboard.cpp
             JNIXBMCVideoView.cpp
             JNIXBMCAudioManagerOnAudioFocusChangeListener.cpp
             JNIXBMCSurfaceTextureOnFrameAvailableListener.cpp
@@ -21,10 +23,12 @@ set(SOURCES android_main.cpp
             JNIXBMCSpeechRecognitionListener.cpp
             JNIXBMCConnectivityManagerNetworkCallback.cpp
             JNIXBMCBroadcastReceiver.cpp
+            JNIXBMCMediaCodecCallback.cpp
             ${NDKROOT}/sources/android/native_app_glue/android_native_app_glue.c)
 
 set(HEADERS AndroidJoyStick.h
             AndroidKey.h
+            AndroidKeyboard.h
             AndroidMouse.h
             AndroidTouch.h
             EventLoop.h
@@ -32,6 +36,7 @@ set(HEADERS AndroidJoyStick.h
             JNIMainActivity.h
             JNIXBMCMainView.h
             JNIXBMCMediaSession.h
+            JNIXBMCNativeKeyboard.h
             JNIXBMCVideoView.h
             JNIXBMCAudioManagerOnAudioFocusChangeListener.h
             JNIXBMCSurfaceTextureOnFrameAvailableListener.h
@@ -46,6 +51,7 @@ set(HEADERS AndroidJoyStick.h
             JNIXBMCSpeechRecognitionListener.h
             JNIXBMCConnectivityManagerNetworkCallback.h
             JNIXBMCBroadcastReceiver.h
+            JNIXBMCMediaCodecCallback.h
             XBMCApp.h)
 
 set_source_files_properties(${NDKROOT}/sources/android/native_app_glue/android_native_app_glue.c PROPERTIES

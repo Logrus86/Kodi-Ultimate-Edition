@@ -10,15 +10,16 @@
 
 #include "jobs/Job.h"
 #include "jobs/LambdaJob.h"
+#include "threads/Condition.h"
 #include "threads/CriticalSection.h"
 #include "threads/Event.h"
 
 #include <algorithm>
 #include <array>
-#include <atomic>
+#include <list>
 #include <queue>
 #include <string>
-#include <unordered_map>
+#include <thread>
 #include <vector>
 
 class IJobCallback;
@@ -101,6 +102,20 @@ public:
   void CancelJobs();
 
   /*!
+   \brief Stop calling back an object that is about to be destroyed
+   Takes the callback off every job, and returns once no other thread is calling it; it is not
+   called again after that. A job left without callbacks still runs, but ShouldCancel() then tells
+   it to stop. A call being made on this thread is not waited for, so that a callback may remove
+   itself.
+   Must not be called holding a lock that the callback takes, nor from a job's destructor or
+   OnJobAbort(), which run with the job manager's own lock held. Nor may calls on two threads each
+   remove the callback that the other is in, as each would then wait for the other.
+   \param callback the callback to remove
+   \sa AddJob()
+   */
+  void RemoveCallback(const IJobCallback* callback);
+
+  /*!
    \brief Re-start accepting jobs again
    Called after calling CancelJobs() to allow this manager to accept more jobs
    \throws std::logic_error if the manager was not previously cancelled
@@ -129,6 +144,18 @@ public:
    */
   void UnPauseJobs();
 
+  /*! \brief Whether jobs of priority PRIORITY_LOW_PAUSABLE are currently suspended
+   \sa PauseJobs, UnPauseJobs
+   */
+  bool ArePausableJobsPaused() const;
+
+  /*! \brief Maximum jobs to run at once at PRIORITY_LOW_PAUSABLE
+
+   \return the limit
+   \sa CJobQueue
+   */
+  static unsigned int GetMaxPausableWorkers();
+
   /*!
    \brief Checks to see if any jobs with specific priority are currently processing.
    \param priority to search for
@@ -154,13 +181,7 @@ public:
    \return true if the job has been cancelled, else returns false.
    \sa IJobCallback, CJob
    */
-  bool OnJobProgress(unsigned int progress, unsigned int total, const CJob* job) const;
-
-  /*!
-   \brief Get a new job to process. Blocks until a new job is available, or a timeout has occurred.
-   \sa CJob
-   */
-  CJob* GetNextJob();
+  bool OnJobProgress(unsigned int progress, unsigned int total, const CJob* job);
 
   /*!
    \brief Get the number of pending callbacks for a job during completion.
@@ -175,7 +196,15 @@ private:
   CJobManager const& operator=(CJobManager const&) = delete;
 
   class CJobWorker;
+  class CUnlockedCall;
   struct JobFinder;
+
+  /*!
+   \brief Get a new job to process. Blocks until a new job is available, or a timeout has occurred.
+   \param worker the worker asking, removed from the workers when there is no job for it.
+   \sa CJob
+   */
+  CJob* GetNextJob(const CJobWorker* worker);
 
   class CWorkItem
   {
@@ -199,11 +228,16 @@ private:
     CJob* GetJob() const { return m_job; }
     unsigned int GetId() const { return m_id; }
     const std::vector<IJobCallback*>& GetCallbacks() const { return m_callbacks; }
+    bool HasCallback(const IJobCallback* callback) const
+    {
+      return std::ranges::find(m_callbacks, callback) != m_callbacks.end();
+    }
     void AddCallback(IJobCallback* callback)
     {
-      if (callback && std::ranges::find(m_callbacks, callback) == m_callbacks.end())
+      if (callback && !HasCallback(callback))
         m_callbacks.push_back(callback);
     }
+    void RemoveCallback(const IJobCallback* callback) { std::erase(m_callbacks, callback); }
     IJobCallback* PopCallback()
     {
       if (m_callbacks.empty())
@@ -226,9 +260,36 @@ private:
    */
   CJob* PopJob();
 
+  /*! \brief Workers that are unavailable: running a job, or still in its callbacks.
+   Must be called with m_section held.
+   */
+  size_t GetBusyCount() const;
+
+  /*! \brief Take a callback off every job, queued, running or completing
+   Must be called with m_section held.
+   */
+  void RemoveFromJobs(const IJobCallback* callback);
+
   void StartWorkers(CJob::PRIORITY priority);
   void RemoveWorker(const CJobWorker* worker);
+
+  /*! \brief Number of workers available to a priority
+   Each level leaves headroom for the ones above it, so that a busy background never stops
+   higher-priority work from starting.
+   */
   static unsigned int GetMaxWorkers(CJob::PRIORITY priority);
+
+  /*! \brief How many jobs are waiting to be picked up
+   Excludes those of a priority that is currently suspended, as nothing will take them.
+   \return the count, across every priority
+   */
+  size_t CountQueuedJobs() const;
+
+  /*! \brief Whether another job of this priority may start now
+   \param priority priority of the job wanting to start
+   \return true if there is room for it
+   */
+  bool CanStart(CJob::PRIORITY priority) const;
 
   unsigned int m_jobCounter{0};
 
@@ -239,12 +300,21 @@ private:
   std::array<JobQueue, CJob::PRIORITY_DEDICATED + 1> m_jobQueue;
   bool m_pauseJobs{false};
   Processing m_processing;
+  // Jobs out of m_processing whose callbacks are still running
+  std::list<CWorkItem> m_completing;
   Workers m_workers;
+
+  // A call into a callback, made without m_section held
+  struct Call
+  {
+    const IJobCallback* m_callback{nullptr};
+    std::thread::id m_thread;
+    bool operator==(const Call&) const = default;
+  };
+  std::vector<Call> m_calls;
+  XbmcThreads::ConditionVariable m_callEnded;
 
   mutable CCriticalSection m_section;
   CEvent m_jobEvent;
   bool m_running{true};
-
-  // Tracks pending callback count for jobs in completion phase, used by CJob::IsShared()
-  std::unordered_map<const CJob*, std::atomic<size_t>> m_pendingCallbacks;
 };

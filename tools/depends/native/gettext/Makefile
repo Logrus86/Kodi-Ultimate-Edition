@@ -7,7 +7,6 @@ DEPS = ../../Makefile.include Makefile GETTEXT-VERSION ../../download-files.incl
 # configuration settings
 CONFIGURE=./configure --prefix=$(PREFIX) \
                       --disable-csharp \
-                      --disable-native-java \
                       --disable-java \
                       --disable-c++ \
                       --without-emacs \
@@ -16,13 +15,16 @@ CONFIGURE=./configure --prefix=$(PREFIX) \
                       --disable-curses \
                       --disable-acl  \
                       --disable-nls \
-                      --with-included-gettext \
-                      --with-included-glib \
-                      --with-included-libcroco \
                       --with-included-libxml \
                       --without-git \
                       --without-cvs \
                       --disable-shared
+
+ifeq ($(NATIVE_OS), osx)
+  # The bundled libxml always uses iconv, even when configure rejects the
+  # macOS iconv as broken and leaves LIBICONV empty.
+  CONFIGURE+= LIBS=-liconv
+endif
 
 LIBDYLIB=$(PLATFORM)/gettext-tools/src/.libs/libgettextsrc.a
 

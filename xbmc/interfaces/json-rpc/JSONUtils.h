@@ -9,15 +9,18 @@
 #pragma once
 
 #include "JSONRPCUtils.h"
-#include "playlists/SmartPlayList.h"
+#include "interfaces/PlaybackValues.h"
+#include "media/LibraryQuery.h"
 #include "utils/JSONVariantParser.h"
 #include "utils/JSONVariantWriter.h"
 #include "utils/SortUtils.h"
 #include "utils/StringUtils.h"
 #include "utils/Variant.h"
 
+#include <set>
 #include <stdlib.h>
 #include <string.h>
+#include <string>
 #include <vector>
 
 class CDateTime;
@@ -48,22 +51,24 @@ namespace JSONRPC
   public:
     static void MillisecondsToTimeObject(int time, CVariant &result)
     {
-      int ms = time % 1000;
-      result["milliseconds"] = ms;
-      time = (time - ms) / 1000;
-
-      int s = time % 60;
-      result["seconds"] = s;
-      time = (time - s) / 60;
-
-      int m = time % 60;
-      result["minutes"] = m;
-      time = (time -m) / 60;
-
-      result["hours"] = time;
+      KODI::INTERFACES::MillisecondsToTimeObject(time, result);
     }
 
   protected:
+    //! Empty when the value is not an array.
+    static std::set<std::string> FieldNames(const CVariant& properties)
+    {
+      std::set<std::string> fields;
+      if (properties.isArray())
+      {
+        for (CVariant::const_iterator_array field = properties.begin_array();
+             field != properties.end_array(); ++field)
+          fields.insert(field->asString());
+      }
+
+      return fields;
+    }
+
     static void HandleLimits(const CVariant &parameterObject, CVariant &result, int size, int &start, int &end)
     {
       if (size < 0)
@@ -359,29 +364,6 @@ namespace JSONRPC
     }
 
     /*!
-     \brief Checks if the parameter with the given name or at
-     the given position is of a certain type
-     \param parameterObject Object containing all provided parameters
-     \param key Possible name of the parameter
-     \param position Possible position of the parameter
-     \param valueType Expected type of the parameter
-     \return True if the specific parameter is of the given type otherwise false
-     */
-    static inline bool IsParameterType(const CVariant &parameterObject, const char *key, unsigned int position, JSONSchemaType valueType)
-    {
-      if ((valueType & AnyValue) == AnyValue)
-        return true;
-
-      CVariant parameter;
-      if (IsValueMember(parameterObject, key))
-        parameter = parameterObject[key];
-      else if(parameterObject.isArray() && parameterObject.size() > position)
-        parameter = parameterObject[position];
-
-      return IsType(parameter, valueType);
-    }
-
-    /*!
      \brief Checks if the given json value is of the given type
      \param value Json value to check
      \param valueType Expected type of the json value
@@ -483,7 +465,8 @@ namespace JSONRPC
       else
         xspObj["rules"] = filter;
 
-      KODI::PLAYLIST::CSmartPlaylist playlist;
+      // Temporary: v14's filter on the library query; JSON-RPC v15 replaces this helper
+      KODI::MEDIA::CLibraryQuery playlist;
       return playlist.Load(xspObj) && playlist.SaveAsJson(xsp, false);
     }
   };

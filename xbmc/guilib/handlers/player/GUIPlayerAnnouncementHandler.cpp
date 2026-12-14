@@ -14,10 +14,13 @@
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
 #include "interfaces/AnnouncementManager.h"
+#include "messaging/ApplicationMessenger.h"
 #include "resources/LocalizeStrings.h"
 #include "resources/ResourcesComponent.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/SettingsComponent.h"
+
+#include <variant>
 
 CGUIPlayerAnnouncementHandler::CGUIPlayerAnnouncementHandler()
 {
@@ -29,64 +32,53 @@ CGUIPlayerAnnouncementHandler::~CGUIPlayerAnnouncementHandler()
   CServiceBroker::GetAnnouncementManager()->RemoveAnnouncer(this);
 }
 
-void CGUIPlayerAnnouncementHandler::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
-                                             const std::string& sender,
-                                             const std::string& message,
-                                             const CVariant& data)
+void CGUIPlayerAnnouncementHandler::OnPlayerEvent(const ANNOUNCEMENT::PlayerEvent& event)
 {
-  if (message == "OnCommercial")
+  namespace PLAYER = ANNOUNCEMENT::EVENT::PLAYER;
+  auto& localizeStrings{CServiceBroker::GetResourcesComponent().GetLocalizeStrings()};
+  if (const auto* commercial = std::get_if<PLAYER::Commercial>(&event))
   {
     const std::shared_ptr<CAdvancedSettings> advancedSettings =
         CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
     if (advancedSettings && advancedSettings->m_EdlDisplayCommbreakNotifications)
     {
-      CGUIDialogKaiToast::QueueNotification(
-          CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(25011), data.asString());
+      CGUIDialogKaiToast::QueueNotification(localizeStrings.Get(25011), commercial->time);
     }
   }
-  else if (message == "SourceSlow")
+  else if (std::holds_alternative<PLAYER::SourceSlow>(event))
   {
-    CGUIDialogKaiToast::QueueNotification(
-        CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(21454),
-        CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(21455));
+    CGUIDialogKaiToast::QueueNotification(localizeStrings.Get(21454), localizeStrings.Get(21455));
   }
-  else if (message == "OnToggleSkipCommercials")
+  else if (const auto* skip = std::get_if<PLAYER::ToggleSkipCommercials>(&event))
   {
-    CGUIDialogKaiToast::QueueNotification(
-        CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(25011),
-        CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(data.asBoolean() ? 25013
-                                                                                          : 25012));
+    CGUIDialogKaiToast::QueueNotification(localizeStrings.Get(25011),
+                                          localizeStrings.Get(skip->skip ? 25013 : 25012));
   }
-  else if (message == "OnProcessInfo")
+  else if (std::holds_alternative<PLAYER::ProcessInfo>(event))
   {
     if (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() !=
         WINDOW_DIALOG_PLAYER_PROCESS_INFO)
     {
-      CServiceBroker::GetGUI()->GetWindowManager().ActivateWindow(
-          WINDOW_DIALOG_PLAYER_PROCESS_INFO);
+      // post: a synchronous activation blocks this thread until the dialog closes
+      CServiceBroker::GetAppMessenger()->PostMsg(TMSG_GUI_ACTIVATE_WINDOW,
+                                                 WINDOW_DIALOG_PLAYER_PROCESS_INFO, 0);
     }
   }
-  else if (message == "OnPlaybackFailed")
+  else if (std::holds_alternative<PLAYER::PlaybackFailed>(event))
   {
-    CGUIDialogKaiToast::QueueNotification(
-        CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(16026),
-        CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(16029));
+    CGUIDialogKaiToast::QueueNotification(localizeStrings.Get(16026), localizeStrings.Get(16029));
   }
 #if defined(HAVE_LIBBLURAY)
-  else if (message == "OnBlurayMenuError")
+  else if (std::holds_alternative<PLAYER::BlurayMenuError>(event))
   {
-    CGUIDialogKaiToast::QueueNotification(
-        CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(25008),
-        CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(25009));
+    CGUIDialogKaiToast::QueueNotification(localizeStrings.Get(25008), localizeStrings.Get(25009));
   }
-  else if (message == "OnBlurayEncryptedError")
+  else if (std::holds_alternative<PLAYER::BlurayEncryptedError>(event))
   {
-    CGUIDialogKaiToast::QueueNotification(
-        CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(16026),
-        CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(29805));
+    CGUIDialogKaiToast::QueueNotification(localizeStrings.Get(16026), localizeStrings.Get(29805));
   }
 #endif
-  else if (message == "OnMenu")
+  else if (std::holds_alternative<PLAYER::Menu>(event))
   {
     CGUIMessage msg(GUI_MSG_VIDEO_MENU_STARTED, 0, 0);
     CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);

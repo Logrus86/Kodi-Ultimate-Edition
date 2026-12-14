@@ -35,8 +35,8 @@
 #if defined(TARGET_ANDROID)
 #include "platform/android/filesystem/APKDirectory.h"
 #endif
+#include "media/LibraryQuery.h"
 #include "playlists/PlayListFactory.h"
-#include "playlists/SmartPlayList.h"
 #include "settings/MediaSourceSettings.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
@@ -47,16 +47,16 @@ using namespace KODI;
 using namespace KODI::ADDONS;
 using namespace XFILE;
 using namespace PLAYLIST;
+using KODI::MEDIA::MediaSection;
 
 namespace
 {
 bool IsUnderMusicSource(const std::string& path)
 {
-  auto* sources = CMediaSourceSettings::GetInstance().GetSources("music");
-  if (!sources)
-    return false;
   bool isSourceName = false;
-  return CUtil::GetMatchingSource(path, *sources, isSourceName) > -1;
+  return CUtil::GetMatchingSource(
+             path, CMediaSourceSettings::GetInstance().GetSources(MediaSection::MUSIC),
+             isSourceName) > -1;
 }
 
 /*!
@@ -267,7 +267,7 @@ IFileDirectory* CFileDirectoryFactory::Create(const CURL& url, CFileItem* pItem,
   if (url.IsFileType("xsp"))
   { // XBMC Smart playlist - just XML renamed to XSP
     // read the name of the playlist in
-    CSmartPlaylist playlist;
+    MEDIA::CLibraryQuery playlist;
     if (playlist.OpenAndReadName(url))
     {
       pItem->SetLabel(playlist.GetName());
@@ -300,11 +300,17 @@ IFileDirectory* CFileDirectoryFactory::Create(const CURL& url, CFileItem* pItem,
     if (strExtension == ".mkv" && !IsUnderMusicSource(url.Get()))
       return nullptr;
 
-    // Already-expanded chapter rows (have a music tag and a positive end offset)
-    // are going to return nullptr regardless, so skip the music-DB open for them
-    // and only consult the DB on the not-yet-expanded path where it gates the
-    // expensive FFmpeg ContainsFiles() probe.
-    if (!pItem->HasMusicInfoTag() || pItem->GetEndOffset() <= 0)
+    // Already-expanded chapter rows (have a music tag and a play range of their
+    // own) are going to return nullptr regardless, so skip the music-DB open for
+    // them and only consult the DB on the not-yet-expanded path where it gates
+    // the expensive FFmpeg ContainsFiles() probe.
+    //
+    // A last chapter nothing could close carries no end offset, so a positive end
+    // alone does not spot every expanded row: such a row is never the first, and
+    // so always carries a start.
+    const bool expandedRow =
+        pItem->HasMusicInfoTag() && (pItem->GetEndOffset() > 0 || pItem->GetStartOffset() > 0);
+    if (!expandedRow)
     {
       if (HasChaptersInMusicDb(url))
         return nullptr;

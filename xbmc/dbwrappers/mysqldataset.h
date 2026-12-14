@@ -11,6 +11,7 @@
 #include "dataset.h"
 
 #include <string>
+#include <string_view>
 
 #ifdef HAS_MYSQL
 #include <mysql/mysql.h>
@@ -31,6 +32,10 @@ protected:
   /* connect descriptor */
   MYSQL* conn{nullptr};
   bool _in_transaction{false};
+  //! The transaction begun has ended without its commit or rollback: it couldn't be begun, its
+  //! connection was lost, the server rolled it back to end a deadlock, or a statement in it timed out
+  //! waiting for a lock. Nothing more is written in it, and its commit fails.
+  bool _transaction_lost{false};
 
 public:
   /* default constructor */
@@ -75,12 +80,40 @@ public:
   std::string vprepare(std::string_view format, va_list args) override;
 
   bool in_transaction() override { return _in_transaction; }
-  int query_with_reconnect(const char* query);
+  /*!
+   \brief Whether the transaction begun has ended without its commit or rollback, so that what is
+   written now would be committed alone, statement by statement
+   */
+  bool transaction_lost() const { return _in_transaction && _transaction_lost; }
+  int query_with_reconnect(std::string_view query);
   void configure_connection();
 
 private:
   char et_getdigit(double* val, int* cnt) const;
   std::string mysql_vmprintf(const char* zFormat, va_list ap);
+
+  /*!
+   * \brief Query the server's default storage engine.
+   * \return the server's default storage engine, empty in case of error.
+   */
+  std::string GetServerDefaultEngine();
+
+  /*!
+   * \brief Set the storage engine of a table.
+   *        No action if \p targetEngine is already the engine of the table.
+   * \param[in] db Schema/database name containing the table.
+   * \param[in] table Table name
+   * \param[in] targetEngine Engine name to set
+   * \return true for success or no change necessary, false for failure.
+   */
+  bool ChangeStorageEngine(std::string_view db, const char* table, std::string_view targetEngine);
+
+  /*!
+   * \brief Resolve the storage engine to use when copying tables.
+   *        Use the server default if not blacklisted with fallback to hardcoded default
+   * \return Resolved engine name, never empty.
+   */
+  std::string ResolveStorageEngine();
 };
 
 /***************** Class MysqlDataset definition *******************
@@ -115,6 +148,11 @@ public:
 
   /* destructor */
   ~MysqlDataset() override;
+
+  /*! \brief Declare the first integer primary key auto_increment, taking the place of SQLite's
+   AUTOINCREMENT where the statement carries it.
+   */
+  static std::string EnforceAutoIncrement(std::string sql);
 
   /* set autorefresh boolean value (if true - refresh the data after edit()
 or insert() operations default = false) */

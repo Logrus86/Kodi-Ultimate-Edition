@@ -294,8 +294,14 @@ std::vector<CNetworkInterface*>& CNetworkIOS::GetInterfaceList()
   return reinterpret_cast<std::vector<CNetworkInterface*>&>(m_interfaces);
 }
 
+std::unique_lock<std::mutex> CNetworkIOS::LockInterfaceList()
+{
+  return std::unique_lock(m_interfaceMutex);
+}
+
 CNetworkInterface* CNetworkIOS::GetFirstConnectedInterface()
 {
+  [[maybe_unused]] auto interfaceListLock = LockInterfaceList();
   // Renew m_interfaces to be able to handle hard interface changes (adapters removed/added)
   // This allows interfaces to be discovered if none are available at start eg. (Airplane mode on)
   queryInterfaceList();
@@ -401,7 +407,7 @@ std::vector<std::string> CNetworkIOS::GetNameServers()
   return nameServers;
 }
 
-bool CNetworkIOS::PingHost(unsigned long remote_ip, unsigned int timeout_ms)
+bool CNetworkIOS::IcmpPing(unsigned long remote_ip, const std::chrono::milliseconds timeout)
 {
   /*! @todo ARP table is not accessible from iOS11 on. Was initially deprecated in iOS7
    *  WOL/WakeOnAccess can not work without MAC addresses, so was no need to implement

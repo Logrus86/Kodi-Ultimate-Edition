@@ -273,8 +273,6 @@ bool CEGLContextUtils::InitializeDisplay(EGLint renderingApi)
 
 bool CEGLContextUtils::ChooseConfig(EGLint renderableType, EGLint visualId, bool hdr, int alpha)
 {
-  EGLint numMatched{0};
-
   if (m_eglDisplay == EGL_NO_DISPLAY)
   {
     throw std::logic_error("Choosing an EGLConfig requires an EGL display");
@@ -288,7 +286,6 @@ bool CEGLContextUtils::ChooseConfig(EGLint renderableType, EGLint visualId, bool
                {EGL_BLUE_SIZE, 8},
                {EGL_ALPHA_SIZE, alpha},
                {EGL_DEPTH_SIZE, 16},
-               {EGL_STENCIL_SIZE, 0},
                {EGL_SAMPLE_BUFFERS, 0},
                {EGL_SAMPLES, 0},
                {EGL_SURFACE_TYPE, surfaceType},
@@ -304,44 +301,62 @@ bool CEGLContextUtils::ChooseConfig(EGLint renderableType, EGLint visualId, bool
 #endif
 
   const char* errorMsg = nullptr;
-
-  if (eglChooseConfig(m_eglDisplay, attribs.Get(), nullptr, 0, &numMatched) != EGL_TRUE)
-    errorMsg = "failed to query number of EGL configs";
-
-  std::vector<EGLConfig> eglConfigs(numMatched);
-  if (eglChooseConfig(m_eglDisplay, attribs.Get(), eglConfigs.data(), numMatched, &numMatched) != EGL_TRUE)
-    errorMsg = "failed to find EGL configs with appropriate attributes";
-
-  if (errorMsg)
+  const auto chooseConfig = [&](EGLint stencilSize)
   {
-    if (!hdr)
+    errorMsg = nullptr;
+    auto requestedAttribs = attribs;
+    requestedAttribs.Add({{EGL_STENCIL_SIZE, stencilSize}});
+    EGLint numMatched{0};
+    if (eglChooseConfig(m_eglDisplay, requestedAttribs.Get(), nullptr, 0, &numMatched) != EGL_TRUE)
     {
-      CEGLUtils::Log(LOGERROR, errorMsg);
-      Destroy();
+      errorMsg = "failed to query number of EGL configs";
+      return false;
     }
-    else
-      CEGLUtils::Log(LOGINFO, errorMsg);
-    return false;
-  }
 
-  EGLint id{0};
-  for (const auto &eglConfig: eglConfigs)
-  {
-    *currentConfig = eglConfig;
+    std::vector<EGLConfig> eglConfigs(numMatched);
+    if (eglChooseConfig(m_eglDisplay, requestedAttribs.Get(), eglConfigs.data(), numMatched,
+                        &numMatched) != EGL_TRUE ||
+        numMatched == 0)
+    {
+      errorMsg = "failed to find EGL configs with appropriate attributes";
+      return false;
+    }
 
-    if (visualId == 0)
-      break;
+    for (const auto& eglConfig : eglConfigs)
+    {
+      EGLint id{0};
+      if (visualId != 0)
+      {
+        if (eglGetConfigAttrib(m_eglDisplay, eglConfig, EGL_NATIVE_VISUAL_ID, &id) != EGL_TRUE)
+        {
+          CEGLUtils::Log(LOGERROR, "failed to query EGL attribute EGL_NATIVE_VISUAL_ID");
+          continue;
+        }
+        if (visualId != id)
+          continue;
+      }
+      *currentConfig = eglConfig;
+      return true;
+    }
 
-    if (eglGetConfigAttrib(m_eglDisplay, *currentConfig, EGL_NATIVE_VISUAL_ID, &id) != EGL_TRUE)
-      CEGLUtils::Log(LOGERROR, "failed to query EGL attribute EGL_NATIVE_VISUAL_ID");
-
-    if (visualId == id)
-      break;
-  }
-
-  if (visualId != 0 && visualId != id)
-  {
     CLog::Log(LOGDEBUG, "failed to find EGL config with EGL_NATIVE_VISUAL_ID={}", visualId);
+    return false;
+  };
+
+  bool selected = chooseConfig(8);
+  if (!selected && !(renderableType & EGL_OPENGL_BIT))
+  {
+    selected = chooseConfig(0);
+    if (selected)
+      CLog::Log(LOGWARNING, "EGL: no config with eight stencil bits; rotated GUI masks will be "
+                            "hidden on framebuffers without stencil support");
+  }
+
+  if (!selected)
+  {
+    // The display stays with the caller, which may try other formats or renderable types on it
+    if (errorMsg)
+      CEGLUtils::Log(hdr ? LOGINFO : LOGERROR, errorMsg);
     return false;
   }
 
@@ -363,10 +378,11 @@ bool CEGLContextUtils::ChooseConfig(EGLint renderableType, EGLint visualId, bool
   return true;
 }
 
-EGLint CEGLContextUtils::GetConfigAttrib(EGLint attribute) const
+EGLint CEGLContextUtils::GetConfigAttrib(EGLint attribute, bool hdr) const
 {
   EGLint value{0};
-  if (eglGetConfigAttrib(m_eglDisplay, m_eglConfig, attribute, &value) != EGL_TRUE)
+  if (eglGetConfigAttrib(m_eglDisplay, hdr ? m_eglHDRConfig : m_eglConfig, attribute, &value) !=
+      EGL_TRUE)
     CEGLUtils::Log(LOGERROR, "failed to query EGL attribute");
   return value;
 }
@@ -456,6 +472,8 @@ void CEGLContextUtils::SurfaceAttrib()
   }
 }
 
+// Emscripten has no eglSurfaceAttrib().
+#if !defined(TARGET_WASM)
 void CEGLContextUtils::SurfaceAttrib(EGLint attribute, EGLint value)
 {
   if (eglSurfaceAttrib(m_eglDisplay, m_eglSurface, attribute, value) != EGL_TRUE)
@@ -463,6 +481,7 @@ void CEGLContextUtils::SurfaceAttrib(EGLint attribute, EGLint value)
     CEGLUtils::Log(LOGERROR, "failed to set EGL_BUFFER_PRESERVED swap behavior");
   }
 }
+#endif
 
 bool CEGLContextUtils::CreateSurface(EGLNativeWindowType nativeWindow, EGLint HDRcolorSpace /* = EGL_NONE */)
 {

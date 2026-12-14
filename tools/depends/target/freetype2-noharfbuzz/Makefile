@@ -1,6 +1,7 @@
 include ../../Makefile.include FREETYPE2-NOHARFBUZZ-VERSION ../../download-files.include
 DEPS = ../../Makefile.include Makefile FREETYPE2-NOHARFBUZZ-VERSION ../../download-files.include \
-                                        01-darwinembedded-incorrecttoolchain.patch
+                                        01-darwinembedded-incorrecttoolchain.patch \
+                                        02-darwinembedded-exec-program.patch
 
 # Freetype has a circular dependency with harfbuzz.
 # To enable harfbuzz support in freetype, we build this first to bootstrap harfbuzz
@@ -11,7 +12,8 @@ CMAKE_OPTIONS=-DBUILD_SHARED_LIBS=OFF \
               -DFT_DISABLE_BZIP2=ON \
               -DFT_DISABLE_PNG=ON \
               -DFT_DISABLE_HARFBUZZ=ON \
-              -DFT_DISABLE_BROTLI=ON
+              -DFT_DISABLE_BROTLI=ON \
+              -DFT_DISABLE_HVF=ON
 
 ifeq ($(OS), darwin_embedded)
   # We need SDKROOT without the /SDKs/*.sdk for IOS_DEVELOPER_ROOT

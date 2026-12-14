@@ -13,10 +13,12 @@
 #include "Util.h"
 #include "games/GameTypes.h"
 #include "games/tags/GameInfoTag.h"
+#include "language/LanguageTag.h"
 #include "music/tags/MusicInfoTag.h"
 #include "pictures/PictureInfoTag.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/SettingsComponent.h"
+#include "utils/ArtTypes.h"
 #include "utils/StringUtils.h"
 #include "utils/Variant.h"
 #include "utils/log.h"
@@ -257,7 +259,7 @@ namespace XBMCAddon
       else if (lowerKey == "specialsort")
         setSpecialSortRaw(value);
       else if (lowerKey == "fanart_image")
-        item->SetArt("fanart", value);
+        item->SetArt(KODI::ART::TYPE::FANART, value);
       else
         addPropertyRaw(lowerKey, value);
     }
@@ -298,7 +300,7 @@ namespace XBMCAddon
         value = StringUtils::Format("{:f}", GetVideoInfoTag()->GetResumePoint().timeInSeconds);
       }
       else if (lowerKey == "fanart_image")
-        value = item->GetArt("fanart");
+        value = item->GetArt(KODI::ART::TYPE::FANART);
       else
         value = item->GetProperty(lowerKey).asString();
 
@@ -364,6 +366,32 @@ namespace XBMCAddon
     {
       XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
       setContentLookupRaw(enable);
+    }
+
+    void ListItem::setFileTitle(const String& title)
+    {
+      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      setTitleRaw(title);
+    }
+
+    void ListItem::setCount(int count)
+    {
+      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      setCountRaw(count);
+    }
+
+    void ListItem::setSize(int64_t size)
+    {
+      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      setSizeRaw(size);
+    }
+
+    void ListItem::setOverlay(int overlay)
+    {
+      if (overlay < 0 || overlay > 8)
+        throw ListItemException("setOverlay: overlay must be in the range 0 to 8, not %d", overlay);
+      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      item->SetOverlayImage(static_cast<CGUIListItem::GUIIconOverlay>(overlay));
     }
 
     String ListItem::getPath()
@@ -760,6 +788,10 @@ namespace XBMCAddon
 
     void ListItem::setAvailableFanart(const std::vector<Properties>& images)
     {
+      CLog::Log(LOGWARNING,
+                "ListItem.setAvailableFanart() is deprecated and might be removed in future Kodi "
+                "versions. Please use InfoTagVideo.setAvailableFanart().");
+
       XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
       auto infoTag = GetVideoInfoTag();
       infoTag->m_fanart.Clear();
@@ -788,9 +820,6 @@ namespace XBMCAddon
                                        const std::string& art_type,
                                        const std::string& preview,
                                        const std::string& referrer,
-                                       const std::string& cache,
-                                       bool post,
-                                       bool isgz,
                                        int season)
     {
       CLog::Log(LOGWARNING, "ListItem.addAvailableArtwork() is deprecated and might be removed in "
@@ -798,7 +827,7 @@ namespace XBMCAddon
 
       XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
       xbmc::InfoTagVideo::addAvailableArtworkRaw(GetVideoInfoTag(), url, art_type, preview,
-                                                 referrer, cache, post, isgz, season);
+                                                 referrer, season);
     }
 
     void ListItem::addStreamInfo(const char* cType, const Properties& dictionary)
@@ -833,7 +862,7 @@ namespace XBMCAddon
           else if (key == "stereomode")
             video->m_strStereoMode = value;
           else if (key == "language")
-            video->m_strLanguage = value;
+            video->m_language = KODI::LANGUAGE::CLanguageTag::Parse(value);
         }
         xbmc::InfoTagVideo::addStreamRaw(infoTag, video);
       }
@@ -848,7 +877,7 @@ namespace XBMCAddon
           if (key == "codec")
             audio->m_strCodec = value;
           else if (key == "language")
-            audio->m_strLanguage = value;
+            audio->m_language = KODI::LANGUAGE::CLanguageTag::Parse(value);
           else if (key == "channels")
             audio->m_iChannels = strtol(value.c_str(), nullptr, 10);
         }
@@ -863,7 +892,7 @@ namespace XBMCAddon
           const String& value = it.second;
 
           if (key == "language")
-            subtitle->m_strLanguage = value;
+            subtitle->m_language = KODI::LANGUAGE::CLanguageTag::Parse(value);
         }
         xbmc::InfoTagVideo::addStreamRaw(infoTag, subtitle);
       }

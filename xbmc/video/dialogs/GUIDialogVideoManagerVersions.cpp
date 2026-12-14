@@ -19,30 +19,41 @@
 #include "dialogs/GUIDialogOK.h"
 #include "dialogs/GUIDialogSelect.h"
 #include "dialogs/GUIDialogYesNo.h"
-#include "filesystem/DiscDirectoryHelper.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
+#include "media/MediaType.h"
 #include "resources/LocalizeStrings.h"
 #include "resources/ResourcesComponent.h"
 #include "settings/MediaSourceSettings.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
 #include "settings/VideoVersionsSettings.h"
-#include "storage/MediaManager.h"
 #include "utils/FileExtensionProvider.h"
 #include "utils/RegExp.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
 #include "utils/log.h"
+#include "video/VideoDbPaths.h"
 #include "video/VideoManagerTypes.h"
 #include "video/VideoThumbLoader.h"
+#include "video/geometry/ContentGeometryScanner.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <memory>
+#include <ranges>
 #include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+using KODI::MEDIA::MediaSection;
 
 static constexpr unsigned int CONTROL_BUTTON_ADD_VERSION = 22;
 static constexpr unsigned int CONTROL_BUTTON_RENAME_VERSION = 24;
 static constexpr unsigned int CONTROL_BUTTON_SET_DEFAULT = 25;
+static constexpr unsigned int CONTROL_BUTTON_UNGROUP_VERSION = 29;
+static constexpr int NO_VERSION = -1;
 
 CGUIDialogVideoManagerVersions::CGUIDialogVideoManagerVersions()
   : CGUIDialogVideoManager(WINDOW_DIALOG_MANAGE_VIDEO_VERSIONS),
@@ -80,6 +91,10 @@ bool CGUIDialogVideoManagerVersions::OnMessage(CGUIMessage& message)
       {
         SetDefault();
       }
+      else if (control == CONTROL_BUTTON_UNGROUP_VERSION)
+      {
+        Ungroup();
+      }
       break;
     }
   }
@@ -105,11 +120,13 @@ void CGUIDialogVideoManagerVersions::UpdateButtons()
       m_defaultVideoVersion->GetVideoInfoTag()->m_iDbId)
   {
     DisableRemove();
+    CONTROL_DISABLE(CONTROL_BUTTON_UNGROUP_VERSION);
     CONTROL_DISABLE(CONTROL_BUTTON_SET_DEFAULT);
   }
   else
   {
     EnableRemove();
+    CONTROL_ENABLE(CONTROL_BUTTON_UNGROUP_VERSION);
     CONTROL_ENABLE(CONTROL_BUTTON_SET_DEFAULT);
   }
 
@@ -151,13 +168,12 @@ void CGUIDialogVideoManagerVersions::SetVideoAsset(const std::shared_ptr<CFileIt
 {
   CGUIDialogVideoManager::SetVideoAsset(item);
 
-  SetSelectedVideoAsset(m_defaultVideoVersion);
+  if (m_selectedVideoAsset == nullptr)
+    SetSelectedVideoAsset(m_defaultVideoVersion);
 }
 
 void CGUIDialogVideoManagerVersions::Remove()
 {
-  const MediaType mediaType{m_videoAsset->GetVideoInfoTag()->m_type};
-
   // default video version is not allowed
   if (m_database.IsDefaultVideoVersion(m_selectedVideoAsset->GetVideoInfoTag()->m_iDbId))
   {
@@ -166,6 +182,45 @@ void CGUIDialogVideoManagerVersions::Remove()
   }
 
   CGUIDialogVideoManager::Remove();
+}
+
+void CGUIDialogVideoManagerVersions::Ungroup()
+{
+  // default video version is not allowed
+  if (m_database.IsDefaultVideoVersion(m_selectedVideoAsset->GetVideoInfoTag()->m_iDbId))
+  {
+    CGUIDialogOK::ShowAndGetInput(CVariant{40043}, CVariant{40044});
+    return;
+  }
+
+  // confirm the action
+  if (!m_selectedVideoAsset || !m_selectedVideoAsset->HasVideoInfoTag() ||
+      !CGUIDialogYesNo::ShowAndGetInput(
+          40043, StringUtils::Format(
+                     CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(40045),
+                     m_selectedVideoAsset->GetVideoInfoTag()->GetAssetInfo().GetTitle())))
+  {
+    return;
+  }
+
+  if (UngroupImpl())
+  {
+    // refresh data and controls
+    Refresh();
+    RefreshSelectedVideoAsset();
+    UpdateControls();
+  }
+}
+
+bool CGUIDialogVideoManagerVersions::UngroupImpl()
+{
+  if (!m_videoAsset->HasVideoInfoTag() ||
+      m_database.ConvertVersionToVideo(*m_videoAsset->GetVideoInfoTag(),
+                                       *m_selectedVideoAsset->GetVideoInfoTag()) < 0)
+    return false;
+
+  m_hasUpdatedItems = true;
+  return true;
 }
 
 void CGUIDialogVideoManagerVersions::SetDefault()
@@ -265,9 +320,10 @@ bool CGUIDialogVideoManagerVersions::AddVideoVersion()
 
         const auto tag{m_videoAsset->GetVideoInfoTag()};
 
-        return ChooseVideoAndConvertToVideoVersion(items, m_videoAsset->GetVideoContentType(),
-                                                   tag->m_type, tag->m_iDbId, videoDb,
-                                                   MediaRole::Parent, Mode::INTERACTIVE, false);
+        [[maybe_unused]] const auto [result, movieDbId] = ChooseVideoAndConvertToVideoVersion(
+            items, m_videoAsset->GetVideoContentType(), tag->m_iDbId, videoDb, MediaRole::Parent,
+            Mode::INTERACTIVE, false);
+        return result == VersionConversionResult::SUCCESS;
       }
 
       case CGUIDialogYesNo::DIALOG_RESULT_YES:
@@ -321,9 +377,10 @@ bool CGUIDialogVideoManagerVersions::AddVideoVersion()
 
     const auto tag{m_videoAsset->GetVideoInfoTag()};
 
-    return ChooseVideoAndConvertToVideoVersion(items, m_videoAsset->GetVideoContentType(),
-                                               tag->m_type, tag->m_iDbId, videoDb,
-                                               MediaRole::Parent, Mode::INTERACTIVE, false);
+    [[maybe_unused]] const auto [result, movieDbId] = ChooseVideoAndConvertToVideoVersion(
+        items, m_videoAsset->GetVideoContentType(), tag->m_iDbId, videoDb, MediaRole::Parent,
+        Mode::INTERACTIVE, false);
+    return result == VersionConversionResult::SUCCESS;
   }
   return false;
 }
@@ -338,108 +395,17 @@ int GetPartNumberInTitle(const std::string& title)
 }
 } // namespace
 
-void CGUIDialogVideoManagerVersions::RemovePartNumberFromTitle()
+void CGUIDialogVideoManagerVersions::RemovePartNumberFromTitle(int dbId,
+                                                               VideoDbContentType itemType,
+                                                               CVideoDatabase& db)
 {
-  if (!m_videoAsset || !m_videoAsset->HasVideoInfoTag())
-    return;
-
-  CVideoInfoTag* tag{m_videoAsset->GetVideoInfoTag()};
-  std::string& title{tag->m_strTitle};
+  CVideoInfoTag tag{db.GetDetailsByTypeAndId(itemType, dbId)};
+  std::string title{tag.m_strTitle};
   if (const int offset{GetPartNumberInTitle(title)}; offset >= 0)
   {
     title.erase(offset);
-    VideoDbContentType iType{m_videoAsset->GetVideoContentType()};
-    m_database.UpdateMovieTitle(tag->m_iDbId, title, iType);
+    db.UpdateMovieTitle(dbId, title, itemType);
   }
-}
-
-bool CGUIDialogVideoManagerVersions::ChoosePlaylist(const std::shared_ptr<CFileItem>& item,
-                                                    ReplaceExistingFile replaceExistingFile)
-{
-  // Open database
-  if (!m_database.IsOpen() && !m_database.Open())
-  {
-    CLog::LogF(LOGERROR, "Failed to open video database!");
-    return false;
-  }
-
-  // Select the playlist using the simple menu
-  const std::string oldPath{item->GetDynPath()};
-  item->SetProperty("force_playlist_selection", true);
-  const int idMovie{m_database.GetMovieId(oldPath)};
-
-  if (XFILE::CDiscDirectoryHelper::GetOrShowPlaylistSelection(
-          *item, XFILE::MenuDecision::SHOW_SIMPLE_MENU) &&
-      oldPath != item->GetDynPath())
-  {
-    // Add playlist file as bluray://
-    int idFile;
-    bool videoDbSuccess{false};
-    m_database.BeginTransaction();
-    if (replaceExistingFile == ReplaceExistingFile::YES)
-    {
-      idFile = m_database.SetFileForMedia(
-          item->GetDynPath(), item->GetVideoContentType(), item->GetVideoInfoTag()->m_iDbId,
-          CVideoDatabase::FileRecord{.m_idFile = item->GetVideoInfoTag()->m_iFileId,
-                                     .m_dateAdded = item->GetVideoInfoTag()->m_dateAdded});
-      videoDbSuccess = idFile > 0;
-      if (videoDbSuccess)
-      {
-        m_database.SetStreamDetailsForFile(item->GetVideoInfoTag()->m_streamDetails,
-                                           item->GetDynPath());
-
-        // Notify all windows to update the file item
-        CFileItem oldItem{*item};
-        oldItem.SetPath(oldPath);
-        CGUIMessage msg{GUI_MSG_NOTIFY_ALL,
-                        0,
-                        0,
-                        GUI_MSG_UPDATE_ITEM,
-                        GUI_MSG_FLAG_FORCE_UPDATE,
-                        std::make_shared<CFileItem>(oldItem)};
-        CServiceBroker::GetGUI()->GetWindowManager().SendMessage(msg);
-      }
-    }
-    else
-    {
-      // Choose a video version for the video
-      const int idVideoVersion{ChooseVideoAsset(item, VideoAssetType::VERSION, "")};
-      if (idVideoVersion < 0)
-        return false;
-
-      idFile = m_database.AddFile(item->GetDynPath(), "", item->GetVideoInfoTag()->m_dateAdded);
-      if (idFile > 0)
-      {
-        videoDbSuccess = true;
-        m_database.SetStreamDetailsForFileId(item->GetVideoInfoTag()->m_streamDetails, idFile);
-        if (!m_database.AddOrUpdateVideoVersion(item->GetVideoContentType(), idMovie, idFile,
-                                                idVideoVersion, VideoAssetType::VERSION))
-          return false;
-      }
-
-      // Remove (Disc n) from title if we are now spanning discs or folders
-      if (!URIUtils::CompareDiscPaths(m_videoAsset->GetDynPath(), item->GetDynPath()))
-        RemovePartNumberFromTitle();
-    }
-
-    if (videoDbSuccess)
-    {
-      // New disc video version will not have any art so use the art from the disc
-      m_database.SetArtForItem(idFile, MediaTypeVideoVersion, item->GetArt());
-      m_database.CommitTransaction();
-    }
-    else
-      m_database.RollbackTransaction();
-
-    // refresh data and controls
-    Refresh();
-    UpdateControls();
-    m_hasUpdatedItems = true;
-
-    return videoDbSuccess;
-  }
-
-  return false;
 }
 
 bool CGUIDialogVideoManagerVersions::ManageVideoVersions(const std::shared_ptr<CFileItem>& item)
@@ -497,15 +463,14 @@ std::shared_ptr<CFileItem> ChooseVideo(CFileItemList& items, MediaRole role)
 }
 } // namespace
 
-bool CGUIDialogVideoManagerVersions::ChooseVideoAndConvertToVideoVersion(
-    CFileItemList& items,
-    VideoDbContentType itemType,
-    const std::string& mediaType,
-    int dbId,
-    CVideoDatabase& videoDb,
-    MediaRole role,
-    Mode mode,
-    bool setDefaultVersion)
+std::pair<VersionConversionResult, int> CGUIDialogVideoManagerVersions::
+    ChooseVideoAndConvertToVideoVersion(CFileItemList& items,
+                                        VideoDbContentType itemType,
+                                        int dbId,
+                                        CVideoDatabase& videoDb,
+                                        MediaRole role,
+                                        Mode mode,
+                                        bool setDefaultVersion)
 {
   std::shared_ptr<CFileItem> selectedItem;
 
@@ -517,11 +482,25 @@ bool CGUIDialogVideoManagerVersions::ChooseVideoAndConvertToVideoVersion(
   if (!selectedItem)
   {
     if (mode == Mode::NON_INTERACTIVE)
-      CLog::Log(LOGINFO,
-                "Automated video version creation stopped by multiple existing similar videos");
-    return false;
+      CLog::LogF(LOGINFO,
+                 "Automated video version creation stopped by multiple existing similar videos");
+
+    return {VersionConversionResult::CANCELLED, NO_VERSION};
   }
 
+  return ConvertToVideoVersion(selectedItem, itemType, dbId, videoDb, role, mode,
+                               setDefaultVersion);
+}
+
+std::pair<VersionConversionResult, int> CGUIDialogVideoManagerVersions::ConvertToVideoVersion(
+    const std::shared_ptr<CFileItem>& selectedItem,
+    VideoDbContentType itemType,
+    int dbId,
+    CVideoDatabase& videoDb,
+    MediaRole role,
+    Mode mode,
+    bool setDefaultVersion)
+{
   int sourceDbId, targetDbId;
   switch (role)
   {
@@ -534,7 +513,7 @@ bool CGUIDialogVideoManagerVersions::ChooseVideoAndConvertToVideoVersion(
       targetDbId = dbId;
       break;
     default:
-      return false;
+      return {VersionConversionResult::FAILED, NO_VERSION};
   }
 
   CFileItemList list;
@@ -546,12 +525,13 @@ bool CGUIDialogVideoManagerVersions::ChooseVideoAndConvertToVideoVersion(
                           !CGUIDialogYesNo::ShowAndGetInput(CVariant{40014}, CVariant{40037})))
   {
     if (mode == Mode::NON_INTERACTIVE)
-      CLog::Log(LOGINFO,
-                "Automated video version creation stopped by multiple versions of the source video "
-                "dbid {} path '{}'",
-                sourceDbId, CURL::GetRedacted(selectedItem->GetDynPath()));
+      CLog::LogF(
+          LOGINFO,
+          "Automated video version creation stopped by multiple versions of the source video "
+          "dbid {} path '{}'",
+          sourceDbId, CURL::GetRedacted(selectedItem->GetDynPath()));
 
-    return false;
+    return {VersionConversionResult::CANCELLED, NO_VERSION};
   }
 
   // Selection of the version type. Leave unchanged by default.
@@ -561,19 +541,35 @@ bool CGUIDialogVideoManagerVersions::ChooseVideoAndConvertToVideoVersion(
   {
     versionTypeId = ChooseVideoAsset(selectedItem, VideoAssetType::VERSION, "");
     if (versionTypeId < 0)
-      return false;
+      return {VersionConversionResult::CANCELLED, NO_VERSION};
   }
 
-  const int idFile = videoDb.GetFileIdByMovie(sourceDbId);
+  // The file of the source movie, needed to make the new version the default one.
+  // Must be retrieved before the conversion, which reassigns the file to the target movie.
+  const int idFile{videoDb.GetFileIdByMovie(sourceDbId)};
+
+  // For the log, as the conversion deletes the source movie
+  CFileItem sourceItem;
+  videoDb.GetDetailsByTypeAndId(sourceItem, itemType, sourceDbId);
 
   if (!videoDb.ConvertVideoToVersion(itemType, sourceDbId, targetDbId, versionTypeId,
-                                     VideoAssetType::VERSION, DeleteMovieCascadeAction::ALL_ASSETS))
-    return false;
+                                     VideoAssetType::VERSION))
+  {
+    CLog::LogF(LOGERROR, "Failed to convert movie id {} into a version of movie id {}", sourceDbId,
+               targetDbId);
+    return {VersionConversionResult::FAILED, NO_VERSION};
+  }
 
-  if (setDefaultVersion)
-    return (idFile >= 0 && videoDb.SetDefaultVideoVersion(itemType, targetDbId, idFile));
+  CLog::LogF(LOGDEBUG, "Converted movie id {} ('{}') into a version of movie id {}", sourceDbId,
+             CURL::GetRedacted(sourceItem.GetDynPath()), targetDbId);
 
-  return true;
+  if (setDefaultVersion &&
+      (idFile < 0 || !videoDb.SetDefaultVideoVersion(itemType, targetDbId, idFile)))
+    CLog::LogF(LOGERROR, "Failed to set file id {} as the default version of movie id {}", idFile,
+               targetDbId);
+
+  // Success is returned even if the default version could not be set, since the conversion itself was successful.
+  return {VersionConversionResult::SUCCESS, targetDbId};
 }
 
 bool CGUIDialogVideoManagerVersions::GetAllOtherMovies(const std::shared_ptr<CFileItem>& item,
@@ -583,14 +579,10 @@ bool CGUIDialogVideoManagerVersions::GetAllOtherMovies(const std::shared_ptr<CFi
   if (!item || !item->HasVideoInfoTag())
     return false;
 
-  // get video list
-  const std::string videoTitlesDir{StringUtils::Format(
-      "videodb://{}/titles", CMediaTypes::ToPlural(item->GetVideoInfoTag()->m_type))};
-
   list.Clear();
 
   if (item->GetVideoContentType() == VideoDbContentType::MOVIES)
-    videoDb.GetMoviesNav(videoTitlesDir, list);
+    videoDb.GetMoviesNav(KODI::VIDEO::DB_PATH::MOVIE_TITLES, list);
   else
     return false;
 
@@ -603,37 +595,131 @@ bool CGUIDialogVideoManagerVersions::GetAllOtherMovies(const std::shared_ptr<CFi
                 ? SortAttributeIgnoreArticle
                 : SortAttributeNone);
 
-  if (!PostProcessList(list, item->GetVideoInfoTag()->m_iDbId))
-    return false;
+  PostProcessList(list, item->GetVideoInfoTag()->m_iDbId);
 
   return true;
 }
 
-bool CGUIDialogVideoManagerVersions::ProcessVideoVersion(VideoDbContentType itemType, int dbId)
+namespace
 {
-  if (itemType != VideoDbContentType::MOVIES)
-    return false;
+/*!
+ * \brief Without the user to choose among several similar movies, those in the folder of the item
+ * are taken to be its other discs or copies, and made one movie.
+ * \param[in] item the movie that is to become a version of another
+ * \param[in,out] list the similar movies, left with just the one those beside the item now are.
+ * Left as it was when none is beside it.
+ * \param[in] videodb database connection to use
+ * \return false if making them one movie failed
+ */
+bool MergeMoviesBeside(const CFileItem& item, CFileItemList& list, CVideoDatabase& videodb)
+{
+  // A stack plays its discs in turn, so isn't a copy of any of them
+  const std::string& file{item.GetVideoInfoTag()->m_strFileNameAndPath};
+  if (URIUtils::IsStack(file))
+    return true;
 
-  CVideoDatabase videodb;
-  if (!videodb.Open())
+  // The folder above any "Disc n" folder, which holds all the discs of a movie
+  const auto movieFolder{[](const std::string& path)
+                         { return CFileItem{path, false}.GetBaseMoviePath(true); }};
+  const std::string folder{movieFolder(file)};
+
+  std::vector<std::shared_ptr<CFileItem>> beside;
+  for (const auto& movie : list)
   {
-    CLog::LogF(LOGERROR, "Failed to open video database!");
-    return false;
+    const std::string& movieFile{movie->GetVideoInfoTag()->m_strFileNameAndPath};
+    if (!URIUtils::IsStack(movieFile) && URIUtils::PathEquals(movieFolder(movieFile), folder, true))
+      beside.emplace_back(movie);
+  }
+  if (beside.empty())
+    return true;
+
+  // The candidates were only compared with the item, which may lack the kind of id they differ by
+  for (auto first = beside.cbegin(); first != beside.cend(); ++first)
+  {
+    for (auto second = first + 1; second != beside.cend(); ++second)
+    {
+      if ((*first)->GetVideoInfoTag()->HasConflictingUniqueID(*(*second)->GetVideoInfoTag()))
+      {
+        CLog::LogF(LOGINFO, "Automated video version creation stopped by conflicting unique ids");
+        return true;
+      }
+    }
   }
 
-  CFileItem item;
-  if (!videodb.GetDetailsByTypeAndId(item, itemType, dbId))
-    return false;
+  // Of the movies already in the library, the one of the lowest disc is kept and the others join
+  // it, as does the item. The item has just been added from its scraper or nfo, while they may
+  // hold what the user set on them, which a movie made a version loses.
+  std::ranges::sort(beside, {},
+                    [](const std::shared_ptr<CFileItem>& movie)
+                    {
+                      const CVideoInfoTag& tag{*movie->GetVideoInfoTag()};
+                      const std::string disc{
+                          CUtil::GetPartNumberFromPath(tag.m_strFileNameAndPath)};
+                      return std::make_tuple(disc.empty(), std::atoi(disc.c_str()), tag.m_iDbId);
+                    });
+  const int targetDbId{beside.front()->GetVideoInfoTag()->m_iDbId};
+  for (const auto& movie : beside | std::views::drop(1))
+  {
+    const int dbId{movie->GetVideoInfoTag()->m_iDbId};
+    if (!videodb.ConvertVideoToVersion(VideoDbContentType::MOVIES, dbId, targetDbId, -1,
+                                       VideoAssetType::VERSION))
+    {
+      CLog::LogF(LOGERROR, "Failed to convert movie id {} into a version of movie id {}", dbId,
+                 targetDbId);
+      return false;
+    }
+    CLog::LogF(LOGDEBUG, "Converted movie id {} into a version of movie id {} beside it in '{}'",
+               dbId, targetDbId, CURL::GetRedacted(folder));
+  }
 
-  CFileItemList list;
-  videodb.GetSameVideoItems(item, list);
+  list.Clear();
+  list.Add(beside.front());
+  return true;
+}
+} // namespace
 
-  if (list.Size() < 2)
-    return false;
+std::pair<VersionConversionResult, int> CGUIDialogVideoManagerVersions::ProcessVideoVersion(
+    VideoDbContentType itemType,
+    int dbId,
+    CVideoDatabase& videodb,
+    int targetDbId /* = -1 */,
+    bool canBecomeDefault /* = true */)
+{
+  if (itemType != VideoDbContentType::MOVIES)
+    return {VersionConversionResult::FAILED, NO_VERSION};
 
   const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
   const auto action = static_cast<SimilarVideoScanAction>(
       settings->GetInt(CSettings::SETTING_VIDEOLIBRARY_SIMILARVIDEOACTION));
+  if (action == SimilarVideoScanAction::NONE)
+  {
+    CLog::LogF(LOGDEBUG, "Version creation disabled by settings");
+    return {VersionConversionResult::NOT_ALLOWED, NO_VERSION};
+  }
+
+  CFileItem item;
+  if (!videodb.GetDetailsByTypeAndId(item, itemType, dbId))
+    return {VersionConversionResult::FAILED, NO_VERSION};
+
+  // If the caller already knows which movie dbId should become a version of, use it
+  // (eg. a merge already confirmed for an earlier, related item ie. for bluray versions)
+  std::shared_ptr<CFileItem> targetItem;
+  if (targetDbId >= 0)
+  {
+    targetItem = std::make_shared<CFileItem>();
+    if (!videodb.GetDetailsByTypeAndId(*targetItem, itemType, targetDbId))
+      return {VersionConversionResult::FAILED, NO_VERSION};
+  }
+
+  // Get items for merge choice (if not target already identified)
+  CFileItemList list;
+  if (!targetItem)
+  {
+    videodb.GetSameVideoItems(item, list);
+
+    if (list.Size() < 2)
+      return {VersionConversionResult::NOT_NEEDED, NO_VERSION};
+  }
 
   switch (action)
   {
@@ -642,13 +728,28 @@ bool CGUIDialogVideoManagerVersions::ProcessVideoVersion(VideoDbContentType item
       std::string path;
       videodb.GetFilePathById(dbId, path, itemType);
 
-      if (!CGUIDialogYesNo::ShowAndGetInput(
-              CVariant{40008},
-              StringUtils::Format(
-                  CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(40009),
-                  item.GetVideoInfoTag()->GetTitle(), path)))
+      if (URIUtils::IsBlurayPath(path))
       {
-        return false;
+        if (!CGUIDialogYesNo::ShowAndGetInput(
+                CVariant{40008},
+                StringUtils::Format(
+                    CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(40042),
+                    item.GetVideoInfoTag()->GetTitle(),
+                    std::to_string(URIUtils::GetBlurayPlaylistFromPath(item.GetDynPath())),
+                    URIUtils::GetDiscBase(CURL::GetRedacted(item.GetDynPath())),
+                    StringUtils::SecondsToTimeString(
+                        static_cast<long>(item.GetVideoInfoTag()->GetDuration())))))
+          return {VersionConversionResult::CANCELLED, NO_VERSION};
+      }
+      else
+      {
+        if (!CGUIDialogYesNo::ShowAndGetInput(
+                CVariant{40008},
+                StringUtils::Format(
+                    CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(40009),
+                    item.GetVideoInfoTag()->GetTitle(),
+                    URIUtils::GetDecodedPath(CURL::GetRedacted(path)))))
+          return {VersionConversionResult::CANCELLED, NO_VERSION};
       }
       break;
     }
@@ -656,34 +757,66 @@ bool CGUIDialogVideoManagerVersions::ProcessVideoVersion(VideoDbContentType item
       // permission granted through the settings
       break;
     case SimilarVideoScanAction::NONE:
-    default:
-      // no action or unknown value: abort
-      return false;
+      return {VersionConversionResult::NOT_ALLOWED, NO_VERSION}; // Should never get here
   }
 
-  if (!PostProcessList(list, dbId))
-    return false;
+  const Mode mode{action == SimilarVideoScanAction::ASK ? Mode::INTERACTIVE
+                                                        : Mode::NON_INTERACTIVE};
 
-  const MediaType mediaType{item.GetVideoInfoTag()->m_type};
+  // The second and subsequent playlists of a bluray are added without displacing the default,
+  // which the first one returned
+  const bool isDefault{canBecomeDefault &&
+                       settings->GetBool(CSettings::SETTING_VIDEOLIBRARY_NEWVERSIONSAREDEFAULT)};
 
-  const auto isDefault = settings->GetBool(CSettings::SETTING_VIDEOLIBRARY_NEWVERSIONSAREDEFAULT);
+  if (targetItem)
+    return ConvertToVideoVersion(targetItem, itemType, dbId, videodb, MediaRole::NewVersion, mode,
+                                 isDefault);
 
-  return ChooseVideoAndConvertToVideoVersion(
-      list, itemType, mediaType, dbId, videodb, MediaRole::NewVersion,
-      action == SimilarVideoScanAction::ASK ? Mode::INTERACTIVE : Mode::NON_INTERACTIVE, isDefault);
+  PostProcessList(list, dbId);
+
+  // Remove same disc items (unless there is only 1 other item)
+  if (URIUtils::IsBlurayPath(item.GetDynPath()) && list.Size() > 2)
+  {
+    const std::string base{URIUtils::GetDiscBase(item.GetDynPath())};
+    erase_if(list,
+             [&base](const std::shared_ptr<CFileItem>& current)
+             {
+               const std::string currentBase{URIUtils::GetDiscBase(current->GetDynPath())};
+               return !currentBase.empty() && currentBase == base;
+             });
+  }
+
+  // Without the user to confirm, a title/year match is not enough when the unique ids disagree
+  if (mode == Mode::NON_INTERACTIVE)
+  {
+    erase_if(list,
+             [&item](const std::shared_ptr<CFileItem>& current) {
+               return item.GetVideoInfoTag()->HasConflictingUniqueID(*current->GetVideoInfoTag());
+             });
+
+    if (list.IsEmpty())
+    {
+      CLog::LogF(LOGINFO, "Automated video version creation stopped by conflicting unique ids");
+      return {VersionConversionResult::NOT_NEEDED, NO_VERSION};
+    }
+
+    if (list.Size() > 1 && !MergeMoviesBeside(item, list, videodb))
+      return {VersionConversionResult::FAILED, NO_VERSION};
+  }
+
+  return ChooseVideoAndConvertToVideoVersion(list, itemType, dbId, videodb, MediaRole::NewVersion,
+                                             mode, isDefault);
 }
 
 bool CGUIDialogVideoManagerVersions::AddVideoVersionFilePicker()
 {
   // @todo: combine with extras add file logic, structured similarly and sharing most logic.
 
-  const MediaType mediaType{m_videoAsset->GetVideoInfoTag()->m_type};
+  const KODI::MEDIA::TYPE mediaType{m_videoAsset->GetVideoInfoTag()->GetMediaType()};
 
   // prompt to choose a video file
-  std::vector<CMediaSource> sources{*CMediaSourceSettings::GetInstance().GetSources("files")};
-
-  CServiceBroker::GetMediaManager().GetLocalDrives(sources);
-  CServiceBroker::GetMediaManager().GetNetworkLocations(sources);
+  std::vector<CMediaSource> sources{
+      CMediaSourceSettings::GetInstance().GetSources(MediaSection::VIDEO)};
   AppendItemFolderToFileBrowserSources(sources);
 
   std::string path;
@@ -697,11 +830,11 @@ bool CGUIDialogVideoManagerVersions::AddVideoVersionFilePicker()
     const VideoAssetInfo newAsset{m_database.GetVideoVersionInfo(path)};
 
     // @todo look only for a version identified by idFile instead of retrieving all versions
-    if (newAsset.m_idFile != -1 && newAsset.m_assetTypeId != -1)
+    if (newAsset.IsAsset())
     {
       // The video already is a version of the movie
       if (newAsset.m_idMedia == dbId && newAsset.m_mediaType == mediaType &&
-          newAsset.m_assetType == VideoAssetType::VERSION)
+          newAsset.IsAsset(VideoAssetType::VERSION))
       {
         unsigned int msgid{};
 
@@ -726,7 +859,7 @@ bool CGUIDialogVideoManagerVersions::AddVideoVersionFilePicker()
       // The video is an asset of another movie or different asset type of same movie
 
       // The video is an extra, ask for confirmation of the asset type change
-      if (newAsset.m_assetType == VideoAssetType::EXTRA &&
+      if (newAsset.IsAsset(VideoAssetType::EXTRA) &&
           !CGUIDialogYesNo::ShowAndGetInput(
               CVariant{40014},
               StringUtils::Format(
@@ -736,7 +869,7 @@ bool CGUIDialogVideoManagerVersions::AddVideoVersionFilePicker()
       }
 
       std::string videoTitle;
-      if (newAsset.m_mediaType == MediaTypeMovie)
+      if (newAsset.m_mediaType == KODI::MEDIA::TYPE::MOVIE)
       {
         videoTitle = m_database.GetMovieTitle(newAsset.m_idMedia);
       }
@@ -767,35 +900,16 @@ bool CGUIDialogVideoManagerVersions::AddVideoVersionFilePicker()
         }
       }
 
-      // Additional constraints for the conversion of a movie version
-      if (newAsset.m_assetType == VideoAssetType::VERSION &&
-          m_database.IsDefaultVideoVersion(newAsset.m_idFile))
+      if (!m_database.CanAddVideoAsset(newAsset.m_idFile))
       {
-        CFileItemList list;
-        m_database.GetVideoVersions(itemType, newAsset.m_idMedia, list, newAsset.m_assetType);
-
-        if (list.Size() > 1)
-        {
-          // cannot add the default version of a movie with multiple versions to another movie
-          CGUIDialogOK::ShowAndGetInput(CVariant{40014}, CVariant{40038});
-          return false;
-        }
-
-        const int idNewVideoVersion{ChooseVideoAsset(m_videoAsset, VideoAssetType::VERSION, "")};
-        if (idNewVideoVersion != -1)
-        {
-          // Remove (Disc n) from title
-          RemovePartNumberFromTitle();
-          return m_database.ConvertVideoToVersion(itemType, newAsset.m_idMedia, dbId,
-                                                  idNewVideoVersion, VideoAssetType::VERSION,
-                                                  DeleteMovieCascadeAction::ALL_ASSETS);
-        }
-        else
-        {
-          return false;
-        }
+        // cannot add the default version of a movie with multiple versions to another movie
+        CGUIDialogOK::ShowAndGetInput(CVariant{40014}, CVariant{40038});
+        return false;
       }
     }
+
+    // A movie's own file brings the movie
+    const bool bringsMovie{m_database.IsDefaultVideoVersion(newAsset.m_idFile)};
 
     CFileItem item{path, false};
 
@@ -813,7 +927,16 @@ bool CGUIDialogVideoManagerVersions::AddVideoVersionFilePicker()
     if (idNewVideoVersion == -1)
       return false;
 
-    m_database.AddVideoAsset(itemType, dbId, idNewVideoVersion, VideoAssetType::VERSION, item);
+    // Remove (Disc n) from title
+    if (bringsMovie)
+      RemovePartNumberFromTitle(m_videoAsset->GetVideoInfoTag()->m_iDbId,
+                                m_videoAsset->GetVideoContentType(), m_database);
+
+    if (!m_database.AddVideoAsset(itemType, dbId, idNewVideoVersion, VideoAssetType::VERSION, item))
+      return false;
+
+    if (!bringsMovie)
+      KODI::VIDEO::GEOMETRY::CContentGeometryScanner::GetInstance().Sweep();
 
     return true;
   }
@@ -834,8 +957,7 @@ bool CGUIDialogVideoManagerVersions::GetSimilarMovies(const std::shared_ptr<CFil
     return true;
   }
 
-  if (!PostProcessList(list, item->GetVideoInfoTag()->m_iDbId))
-    return false;
+  PostProcessList(list, item->GetVideoInfoTag()->m_iDbId);
 
   return true;
 }
@@ -850,14 +972,10 @@ bool CGUIDialogVideoManagerVersions::AddSimilarMovieAsVersion(
     return false;
   }
 
-  // Choose playlist for blurays
-  DeleteMovieCascadeAction cascadeAction{DeleteMovieCascadeAction::ALL_ASSETS};
-  if (itemMovie->IsBluray())
-  {
-    if (!ChoosePlaylist(itemMovie, ReplaceExistingFile::YES))
-      return false;
-    cascadeAction = DeleteMovieCascadeAction::ALL_ASSETS_NOT_STREAMDETAILS;
-  }
+  // Choose playlist for blurays, unless one has already been determined
+  if (itemMovie->IsBluray() && !URIUtils::IsBlurayPath(itemMovie->GetDynPath()) &&
+      !ChoosePlaylist(itemMovie, ReplaceExistingFile::YES))
+    return false;
 
   // choose a video version type for the video
   const int idVideoVersion{ChooseVideoAsset(itemMovie, VideoAssetType::VERSION, "")};
@@ -865,15 +983,16 @@ bool CGUIDialogVideoManagerVersions::AddSimilarMovieAsVersion(
     return false;
 
   // Remove (Disc n) from title
-  RemovePartNumberFromTitle();
+  RemovePartNumberFromTitle(m_videoAsset->GetVideoInfoTag()->m_iDbId,
+                            m_videoAsset->GetVideoContentType(), m_database);
 
   const int sourceDbId{itemMovie->GetVideoInfoTag()->m_iDbId};
   const int targetDbId{m_videoAsset->GetVideoInfoTag()->m_iDbId};
   return m_database.ConvertVideoToVersion(VideoDbContentType::MOVIES, sourceDbId, targetDbId,
-                                          idVideoVersion, VideoAssetType::VERSION, cascadeAction);
+                                          idVideoVersion, VideoAssetType::VERSION);
 }
 
-bool CGUIDialogVideoManagerVersions::PostProcessList(CFileItemList& list, int dbId)
+void CGUIDialogVideoManagerVersions::PostProcessList(CFileItemList& list, int dbId)
 {
   // Exclude the provided dbId and decorate the items
 
@@ -891,9 +1010,7 @@ bool CGUIDialogVideoManagerVersions::PostProcessList(CFileItemList& list, int db
       continue;
     }
 
-    item->SetLabel2(itemtag->m_strFileNameAndPath);
+    item->SetLabel2(URIUtils::GetDecodedPath(CURL::GetRedacted(itemtag->m_strFileNameAndPath)));
     ++i;
   }
-
-  return true;
 }

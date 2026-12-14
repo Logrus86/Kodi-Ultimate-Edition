@@ -8,7 +8,6 @@
 
 #include "GUIDialogAudioSettings.h"
 
-#include "GUIPassword.h"
 #include "ServiceBroker.h"
 #include "addons/Skin.h"
 #include "application/ApplicationComponents.h"
@@ -16,10 +15,8 @@
 #include "application/ApplicationVolumeHandling.h"
 #include "cores/AudioEngine/Utils/AEUtil.h"
 #include "cores/IPlayer.h"
-#include "dialogs/GUIDialogYesNo.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIMessage.h"
-#include "profiles/ProfileManager.h"
 #include "resources/LocalizeStrings.h"
 #include "resources/ResourcesComponent.h"
 #include "settings/AdvancedSettings.h"
@@ -29,11 +26,11 @@
 #include "settings/lib/Setting.h"
 #include "settings/lib/SettingDefinitions.h"
 #include "settings/lib/SettingsManager.h"
-#include "utils/LangCodeExpander.h"
 #include "utils/StringUtils.h"
 #include "utils/Variant.h"
 #include "utils/log.h"
-#include "video/VideoDatabase.h"
+#include "video/VideoStreamSelect.h"
+#include "video/guilib/VideoGUIUtils.h"
 
 #include <memory>
 #include <string>
@@ -186,31 +183,8 @@ void CGUIDialogAudioSettings::OnSettingAction(const std::shared_ptr<const CSetti
 
 bool CGUIDialogAudioSettings::Save()
 {
-  const std::shared_ptr<CProfileManager> profileManager = CServiceBroker::GetSettingsComponent()->GetProfileManager();
-
-  if (!g_passwordManager.CheckSettingLevelLock(SettingLevel::Expert) &&
-      profileManager->GetMasterProfile().getLockMode() != LockMode::EVERYONE)
-    return true;
-
-  // prompt user if they are sure
-  if (!CGUIDialogYesNo::ShowAndGetInput(CVariant{12376}, CVariant{12377}))
-    return true;
-
-  // reset the settings
-  CVideoDatabase db;
-  if (!db.Open())
-    return true;
-
-  db.EraseAllVideoSettings();
-  db.Close();
-
-  const auto& components = CServiceBroker::GetAppComponents();
-  const auto appPlayer = components.GetComponent<CApplicationPlayer>();
-  CMediaSettings::GetInstance().GetDefaultVideoSettings() = appPlayer->GetVideoSettings();
-  CMediaSettings::GetInstance().GetDefaultVideoSettings().m_AudioStream = -1;
-  float m_AudioDelay = CMediaSettings::GetInstance().GetDefaultVideoSettings().m_AudioDelay;
-  CServiceBroker::GetSettingsComponent()->GetSettings()->Save();
-
+  KODI::VIDEO::UTILS::MakeVideoSettingsDefault([](CVideoSettings& defaults)
+                                               { defaults.m_AudioStream = -1; });
   return true;
 }
 
@@ -403,35 +377,42 @@ void CGUIDialogAudioSettings::AudioStreamsOptionFiller(const SettingConstPtr& se
 {
   const auto& components = CServiceBroker::GetAppComponents();
   const auto appPlayer = components.GetComponent<CApplicationPlayer>();
-  const int audioStreamCount = appPlayer->GetAudioStreamCount();
 
-  // cycle through each audio stream and add it to our list control
-  for (int i = 0; i < audioStreamCount; ++i)
+  if (appPlayer != nullptr)
   {
-    std::string textInfo;
+    using namespace KODI::VIDEO;
+    const std::vector<AudioStreamInfoExt> streams =
+        CVideoStreamSelect::GetAudioStreams(appPlayer.get());
+    const int streamCount = streams.size();
 
-    AudioStreamInfo info;
-    appPlayer->GetAudioStreamInfo(i, info);
+    // cycle through each audio stream and add it to our list control
+    for (int i = 0; i < streamCount; ++i)
+    {
+      const AudioStreamInfoExt& info = streams[i];
 
-    if (!g_LangCodeExpander.Lookup(info.language, textInfo))
-      textInfo = "[" + CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13205) +
-                 "]"; // Unknown
+      std::string strItem = info.languageDesc;
 
-    if (!info.name.empty())
-      textInfo += " - " + info.name;
+      if (!info.name.empty())
+        strItem += " - " + info.name;
 
-    textInfo += FormatCodec(info);
-    textInfo += FormatFlags(info.flags);
+      strItem += FormatCodec(info);
+      strItem += FormatFlags(info.flags);
 
 #if HAS_DS_PLAYER
-    // DSPlayer stream names already carry language, codec and channel layout, so use the
-    // name verbatim instead of the generic description composed above
-    if (CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()->GetCurrentPlayer() == "DSPlayer")
-      textInfo = info.name;
+      // DSPlayer stream names already carry language, codec and channel layout, so use the
+      // name verbatim instead of the generic description composed above
+      if (CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()->GetCurrentPlayer() == "DSPlayer")
+        strItem = info.name;
 #endif
 
-    textInfo += StringUtils::Format(" ({}/{})", i + 1, audioStreamCount);
-    list.emplace_back(std::move(textInfo), i);
+      strItem += StringUtils::Format(" ({}/{})", i + 1, streamCount);
+
+      list.emplace_back(std::move(strItem), info.streamId);
+    }
+  }
+  else
+  {
+    CLog::LogF(LOGERROR, "No application player.");
   }
 
   if (list.empty())

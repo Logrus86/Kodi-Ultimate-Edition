@@ -16,11 +16,12 @@ varying vec4 m_cord0;
 varying vec4 m_cord1;
 varying vec4 m_colour;
 uniform mat4 m_matrix;
+uniform vec4 m_cordStep;
 
 void main()
 {
   gl_Position = m_matrix * m_attrpos;
   m_colour    = m_attrcol;
-  m_cord0     = m_attrcord0;
+  m_cord0.xy  = (m_attrcord0.xy - 0.5) * m_cordStep.xy;
   m_cord1     = m_attrcord1;
 }

@@ -42,6 +42,7 @@
 #include "utils/StringUtils.h"
 #include "utils/TimeUtils.h"
 #include "utils/log.h"
+#include "windowing/GraphicContext.h"
 #include "windowing/linux/OSScreenSaverFreedesktop.h"
 
 #include "platform/linux/TimeUtils.h"
@@ -51,6 +52,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <string_view>
 
 using namespace KODI::WINDOWING;
 using namespace KODI::WINDOWING::WAYLAND;
@@ -171,7 +173,15 @@ bool CWinSystemWayland::InitWindowSystem()
   m_registry->RequestSingleton(m_presentation, 1, 1, false);
   // version 2 adds done() -> required
   // version 3 adds destructor -> optional
-  m_registry->Request<wayland::output_t>(2, 3, std::bind(&CWinSystemWayland::OnOutputAdded, this, _1, _2), std::bind(&CWinSystemWayland::OnOutputRemoved, this, _1));
+  // version 4 adds name() and description() -> optional
+#if WAYLANDPP_VERSION_MAJOR >= 1
+  constexpr std::uint32_t maxOutputVersion = 4;
+#else
+  constexpr std::uint32_t maxOutputVersion = 3;
+#endif
+  m_registry->Request<wayland::output_t>(2, maxOutputVersion,
+                                         std::bind(&CWinSystemWayland::OnOutputAdded, this, _1, _2),
+                                         std::bind(&CWinSystemWayland::OnOutputRemoved, this, _1));
 
   m_registry->Bind();
 
@@ -444,6 +454,7 @@ std::vector<std::string> CWinSystemWayland::GetConnectedOutputs()
 {
   std::unique_lock lock(m_outputsMutex);
   std::vector<std::string> outputs;
+  outputs.emplace_back(OUTPUT_NAME_DEFAULT);
   std::ranges::transform(m_outputs, std::back_inserter(outputs),
                          [this](decltype(m_outputs)::value_type const& pair)
                          { return UserFriendlyOutputName(pair.second); });
@@ -529,7 +540,50 @@ std::shared_ptr<COutput> CWinSystemWayland::FindOutputByUserFriendlyName(const s
                                  return (name == UserFriendlyOutputName(entry.second));
                                });
 
-  return (outputIt == m_outputs.end() ? nullptr : outputIt->second);
+  if (outputIt == m_outputs.end())
+  {
+    // Preserve monitor selections saved before wl_output v4 names were used.
+    outputIt = std::find_if(m_outputs.begin(), m_outputs.end(),
+                            [this, &name](decltype(m_outputs)::value_type const& entry)
+                            { return name == UserFriendlyOutputName(entry.second, true); });
+  }
+
+  if (outputIt != m_outputs.end())
+    return outputIt->second;
+  if (name == OUTPUT_NAME_DEFAULT)
+    return nullptr;
+
+  std::string_view label{name};
+  const auto position = label.rfind(" @");
+  if (position != std::string_view::npos)
+  {
+    const auto coordinates = label.substr(position + 2);
+    const auto separator = coordinates.find('x');
+    if (separator != std::string_view::npos &&
+        coordinates.find_first_not_of("-0123456789x") == std::string_view::npos &&
+        StringUtils::IsInteger(coordinates.substr(0, separator)) &&
+        StringUtils::IsInteger(coordinates.substr(separator + 1)))
+      label = label.substr(0, position);
+  }
+
+  // Descriptions can change; accept only a unique complete output-name match.
+  std::shared_ptr<COutput> match;
+  for (const auto& [id, output] : m_outputs)
+  {
+    const auto connector = output->GetName();
+    if (connector.empty())
+      continue;
+
+    const auto suffix = StringUtils::Format(" ({})", connector);
+    const auto matches = [&](std::string_view value)
+    { return value == connector || (value.size() > suffix.size() && value.ends_with(suffix)); };
+    if (!matches(name) && !matches(label))
+      continue;
+    if (match)
+      return nullptr;
+    match = output;
+  }
+  return match;
 }
 
 std::shared_ptr<COutput> CWinSystemWayland::FindOutputByWaylandOutput(wayland::output_t const& output)
@@ -742,8 +796,16 @@ void CWinSystemWayland::ProcessMessages()
       {
         CLog::LogF(LOGDEBUG, "Output hotplug, re-reading resolutions");
         UpdateResolutions();
+        // Copy, FindOrAddCustomResolution() may reallocate the resolution list
+        auto const desktopRes = CDisplaySettings::GetInstance().GetResolutionInfo(RES_DESKTOP);
+        if (m_bFullScreen)
+        {
+          // UpdateResolutions() dropped the custom resolutions, so the GUI may be on an index
+          // that no longer exists or now describes another mode
+          GetGfxContext().ApplyModeChange(
+              FindOrAddCustomResolution(m_bufferSize, m_fRefreshRate, desktopRes.strOutput));
+        }
         std::unique_lock lock(m_outputsMutex);
-        auto const& desktopRes = CDisplaySettings::GetInstance().GetResolutionInfo(RES_DESKTOP);
         auto output = FindOutputByUserFriendlyName(desktopRes.strOutput);
         auto const& wlOutput = output->GetWaylandOutput();
         // Maybe the output that was added was the one we should be on?
@@ -824,6 +886,10 @@ void CWinSystemWayland::ApplyShellSurfaceState(IShellSurface::StateBitset state)
 {
   m_windowDecorator->SetState(m_configuredSize, m_scale, state);
   m_shellSurfaceState = state;
+  // Enabling or disabling decorations changes the window geometry even when the
+  // configured size stays the same, in which case ApplySizeUpdate() does not
+  // reapply it and a stale decorated geometry would offset the whole window
+  ApplyWindowGeometry();
 }
 
 void CWinSystemWayland::OnConfigure(std::uint32_t serial, CSizeInt size, IShellSurface::StateBitset state)
@@ -940,18 +1006,10 @@ void CWinSystemWayland::SetResolutionInternal(CSizeInt size,
     }
     else
     {
-      // Find matching Kodi resolution member
-      RESOLUTION res{FindMatchingCustomResolution(sizes.bufferSize, refreshRate)};
-      if (res == RES_INVALID)
-      {
-        // Add new resolution if none found
-        RESOLUTION_INFO newResInfo;
-        // we just assume the compositor put us on the right output
-        UpdateDesktopResolution(newResInfo, CDisplaySettings::GetInstance().GetCurrentResolutionInfo().strOutput, sizes.bufferSize.Width(), sizes.bufferSize.Height(), refreshRate, 0);
-        CDisplaySettings::GetInstance().AddResolutionInfo(newResInfo);
-        CDisplaySettings::GetInstance().ApplyCalibrations();
-        res = static_cast<RESOLUTION> (CDisplaySettings::GetInstance().ResolutionInfoSize() - 1);
-      }
+      // we just assume the compositor put us on the right output
+      RESOLUTION res{FindOrAddCustomResolution(
+          sizes.bufferSize, refreshRate,
+          CDisplaySettings::GetInstance().GetCurrentResolutionInfo().strOutput)};
 
       XBMC_Event msg{};
       msg.type = XBMC_MODECHANGE;
@@ -969,6 +1027,24 @@ void CWinSystemWayland::SetResolutionInternal(CSizeInt size,
     // Apply directly, Kodi resolution does not change
     ApplyNextState();
   }
+}
+
+RESOLUTION CWinSystemWayland::FindOrAddCustomResolution(CSizeInt size,
+                                                        float refreshRate,
+                                                        std::string const& output)
+{
+  // Find matching Kodi resolution member
+  RESOLUTION res{FindMatchingCustomResolution(size, refreshRate)};
+  if (res == RES_INVALID)
+  {
+    // Add new resolution if none found
+    RESOLUTION_INFO newResInfo;
+    UpdateDesktopResolution(newResInfo, output, size.Width(), size.Height(), refreshRate, 0);
+    CDisplaySettings::GetInstance().AddResolutionInfo(newResInfo);
+    CDisplaySettings::GetInstance().ApplyCalibrations();
+    res = static_cast<RESOLUTION>(CDisplaySettings::GetInstance().ResolutionInfoSize() - 1);
+  }
+  return res;
 }
 
 void CWinSystemWayland::FinishModeChange(RESOLUTION res)
@@ -1097,17 +1173,39 @@ CWinSystemWayland::SizeUpdateInformation CWinSystemWayland::UpdateSizeVariables(
   return changes;
 }
 
-std::string CWinSystemWayland::UserFriendlyOutputName(std::shared_ptr<COutput> const& output)
+std::string CWinSystemWayland::UserFriendlyOutputName(std::shared_ptr<COutput> const& output,
+                                                      bool legacyName)
 {
   std::vector<std::string> parts;
-  if (!output->GetMake().empty())
+
+  if (!legacyName)
   {
-    parts.emplace_back(output->GetMake());
+    const auto name = output->GetName();
+    const auto description = output->GetDescription();
+    if (!description.empty())
+    {
+      parts.emplace_back(description);
+      if (!name.empty())
+        parts.emplace_back(StringUtils::Format("({})", name));
+    }
+    else if (!name.empty())
+    {
+      parts.emplace_back(name);
+    }
   }
-  if (!output->GetModel().empty())
+
+  if (parts.empty())
   {
-    parts.emplace_back(output->GetModel());
+    if (!output->GetMake().empty())
+    {
+      parts.emplace_back(output->GetMake());
+    }
+    if (!output->GetModel().empty())
+    {
+      parts.emplace_back(output->GetModel());
+    }
   }
+
   if (parts.empty())
   {
     // Fallback to "unknown" if no name received from compositor
@@ -1218,10 +1316,12 @@ void CWinSystemWayland::OnOutputAdded(std::uint32_t name, wayland::proxy_t&& pro
 {
   wayland::output_t output(proxy);
   // This is not accessed from multiple threads
-  m_outputsInPreparation.emplace(name, std::make_shared<COutput>(name, output, std::bind(&CWinSystemWayland::OnOutputDone, this, name)));
+  m_outputsInPreparation.emplace(
+      name, std::make_shared<COutput>(name, output, [this, name](bool labelChanged)
+                                      { OnOutputDone(name, labelChanged); }));
 }
 
-void CWinSystemWayland::OnOutputDone(std::uint32_t name)
+void CWinSystemWayland::OnOutputDone(std::uint32_t name, bool labelChanged)
 {
   auto it = m_outputsInPreparation.find(name);
   if (it != m_outputsInPreparation.end())
@@ -1238,6 +1338,8 @@ void CWinSystemWayland::OnOutputDone(std::uint32_t name)
 
     m_protocol.SendOutMessage(WinSystemWaylandProtocol::OUTPUT_HOTPLUG);
   }
+  else if (labelChanged)
+    m_protocol.SendOutMessage(WinSystemWaylandProtocol::OUTPUT_HOTPLUG);
 
   UpdateBufferScale();
 }
@@ -1355,8 +1457,10 @@ void CWinSystemWayland::ApplyBufferScale()
 
 void CWinSystemWayland::ApplyViewportSizes()
 {
+  // No source rectangle: after a resize the next commit can still carry the old,
+  // smaller buffer, and a source of the new size would be out_of_buffer.
+  // Without one, that buffer is just scaled for a single frame.
   m_viewport.set_destination(m_surfaceSize.Width(), m_surfaceSize.Height());
-  m_viewport.set_source(0.0, 0.0, m_bufferSize.Width(), m_bufferSize.Height());
 }
 
 void CWinSystemWayland::UpdateTouchDpi()
@@ -1429,7 +1533,9 @@ void CWinSystemWayland::PrepareFramePresentation()
       timespec tv = { .tv_sec = static_cast<std::time_t> ((static_cast<std::uint64_t>(tvSecHi) << 32) + tvSecLo), .tv_nsec = static_cast<long>(tvNsec) };
       std::int64_t latency{KODI::LINUX::TimespecDifference(iter->submissionTime, tv)};
       std::uint64_t msc{(static_cast<std::uint64_t>(seqHi) << 32) + seqLo};
-      m_presentationFeedbackHandlers.Invoke(tv, refresh, m_syncOutputID, m_syncOutputRefreshRate, msc);
+      m_presentationRefreshRate = refresh != 0 ? 1.0e9f / refresh : m_syncOutputRefreshRate.load();
+      m_presentationFeedbackHandlers.Invoke(tv, refresh, m_syncOutputID, m_presentationRefreshRate,
+                                            msc);
 
       iter->latency = latency / 1e9f; // nanoseconds to seconds
       float adjust{};
@@ -1526,9 +1632,9 @@ float CWinSystemWayland::GetDisplayLatency()
   }
 }
 
-float CWinSystemWayland::GetSyncOutputRefreshRate()
+float CWinSystemWayland::GetPresentationRefreshRate()
 {
-  return m_syncOutputRefreshRate;
+  return m_presentationRefreshRate;
 }
 
 KODI::CSignalRegistration CWinSystemWayland::RegisterOnPresentationFeedback(

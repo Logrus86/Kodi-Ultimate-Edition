@@ -11,8 +11,8 @@
 #include "CompileInfo.h"
 #include "FileItem.h"
 #include "FileItemList.h"
-#include "LangInfo.h"
 #include "ServiceBroker.h"
+#include "addons/Addon.h"
 #include "addons/AddonBuilder.h"
 #include "addons/AddonDatabase.h"
 #include "addons/AddonEvents.h"
@@ -21,6 +21,7 @@
 #include "addons/AddonSystemSettings.h"
 #include "addons/AddonUpdateRules.h"
 #include "addons/IAddon.h"
+#include "addons/Scraper.h"
 #include "addons/addoninfo/AddonInfo.h"
 #include "addons/addoninfo/AddonInfoBuilder.h"
 #include "addons/addoninfo/AddonType.h"
@@ -41,6 +42,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <mutex>
 #include <set>
 #include <utility>
@@ -62,7 +64,7 @@ namespace
 bool LoadManifest(std::set<std::string, std::less<>>& system,
                   std::set<std::string, std::less<>>& optional)
 {
-  CXBMCTinyXML doc;
+  CXBMCTinyXML2 doc;
   if (!doc.LoadFile("special://xbmc/system/addon-manifest.xml"))
   {
     CLog::Log(LOGERROR, "ADDONS: manifest missing");
@@ -70,7 +72,7 @@ bool LoadManifest(std::set<std::string, std::less<>>& system,
   }
 
   auto root = doc.RootElement();
-  if (!root || root->ValueStr() != "addons")
+  if (!root || strcmp(root->Value(), "addons") != 0)
   {
     CLog::Log(LOGERROR, "ADDONS: malformed manifest");
     return false;
@@ -82,14 +84,15 @@ bool LoadManifest(std::set<std::string, std::less<>>& system,
     if (elem->FirstChild())
     {
       if (XMLUtils::GetAttribute(elem, "optional") == "true")
-        optional.insert(elem->FirstChild()->ValueStr());
+        optional.insert(elem->FirstChild()->Value());
       else
-        system.insert(elem->FirstChild()->ValueStr());
+        system.insert(elem->FirstChild()->Value());
     }
     elem = elem->NextSiblingElement("addon");
   }
   return true;
 }
+
 } // unnamed namespace
 
 CAddonMgr::CAddonMgr()
@@ -148,6 +151,43 @@ bool CAddonMgr::Init()
   }
 
   FindAddons();
+
+  // Incompatible add-ons are disabled during startup; say why on every start
+  std::vector<AddonInfoPtr> incompatible;
+  GetIncompatibleAddonInfos(incompatible, true);
+  for (const auto& addon : incompatible)
+  {
+    if (!CScraper::IsSupported(*addon))
+      CLog::Log(LOGWARNING, "ADDON: {} v{} is incompatible: Kodi runs python scrapers only",
+                addon->ID(), addon->Version().asString());
+
+    for (const auto& dependency : addon->GetDependencies())
+    {
+      if (dependency.optional || !(StringUtils::StartsWith(dependency.id, "xbmc.") ||
+                                   StringUtils::StartsWith(dependency.id, "kodi.")))
+      {
+        continue;
+      }
+
+      const AddonInfoPtr provided = GetAddonInfo(dependency.id, AddonType::UNKNOWN);
+      if (!provided)
+      {
+        CLog::Log(LOGWARNING,
+                  "ADDON: {} v{} is incompatible: it requires {} {}, which this Kodi does not "
+                  "provide",
+                  addon->ID(), addon->Version().asString(), dependency.id,
+                  dependency.version.asString());
+      }
+      else if (!provided->MeetsVersion(dependency.versionMin, dependency.version))
+      {
+        CLog::Log(LOGWARNING,
+                  "ADDON: {} v{} is incompatible: it requires {} {}, this Kodi provides {} to {}",
+                  addon->ID(), addon->Version().asString(), dependency.id,
+                  dependency.version.asString(), provided->MinVersion().asString(),
+                  provided->Version().asString());
+      }
+    }
+  }
 
   //Ensure required add-ons are installed and enabled
   for (const auto& id : m_systemAddons)
@@ -468,24 +508,34 @@ bool CAddonMgr::GetAddonsInternal(AddonType type,
                                   OnlyEnabled onlyEnabled,
                                   CheckIncompatible checkIncompatible) const
 {
-  std::unique_lock lock(m_critSection);
-
-  for (const auto& [_, addonInfo] : m_installedAddons)
+  std::vector<AddonInfoPtr> addonInfos;
   {
-    if (type != AddonType::UNKNOWN && !addonInfo->HasType(type))
-      continue;
+    std::unique_lock lock(m_critSection);
 
-    if (onlyEnabled == OnlyEnabled::CHOICE_YES &&
-        ((checkIncompatible == CheckIncompatible::CHOICE_NO && IsAddonDisabled(addonInfo->ID())) ||
-         (checkIncompatible == CheckIncompatible::CHOICE_YES &&
-          IsAddonDisabledExcept(addonInfo->ID(), AddonDisabledReason::INCOMPATIBLE))))
-      continue;
+    for (const auto& [_, addonInfo] : m_installedAddons)
+    {
+      if (type != AddonType::UNKNOWN && !addonInfo->HasType(type))
+        continue;
 
-    //FIXME: hack for skipping special dependency addons (xbmc.python etc.).
-    //Will break if any extension point is added to them
-    if (addonInfo->MainType() == AddonType::UNKNOWN)
-      continue;
+      if (onlyEnabled == OnlyEnabled::CHOICE_YES &&
+          ((checkIncompatible == CheckIncompatible::CHOICE_NO &&
+            IsAddonDisabled(addonInfo->ID())) ||
+           (checkIncompatible == CheckIncompatible::CHOICE_YES &&
+            IsAddonDisabledExcept(addonInfo->ID(), AddonDisabledReason::INCOMPATIBLE))))
+        continue;
 
+      //FIXME: hack for skipping special dependency addons (xbmc.python etc.).
+      //Will break if any extension point is added to them
+      if (addonInfo->MainType() == AddonType::UNKNOWN)
+        continue;
+
+      addonInfos.emplace_back(addonInfo);
+    }
+  }
+
+  // Add-on construction can acquire locks in other services.
+  for (const auto& addonInfo : addonInfos)
+  {
     AddonPtr addon = CAddonBuilder::Generate(addonInfo, type);
     if (addon)
     {
@@ -1106,6 +1156,10 @@ void CAddonMgr::PublishInstanceRemoved(const std::string& addonId, AddonInstance
 
 bool CAddonMgr::IsCompatible(const std::shared_ptr<const IAddon>& addon) const
 {
+  if (const auto* const kodiAddon{dynamic_cast<const CAddon*>(addon.get())};
+      kodiAddon && kodiAddon->AddonInfo() && !CScraper::IsSupported(*kodiAddon->AddonInfo()))
+    return false;
+
   for (const auto& dependency : addon->GetDependencies())
   {
     if (!dependency.optional)
@@ -1128,6 +1182,9 @@ bool CAddonMgr::IsCompatible(const std::shared_ptr<const IAddon>& addon) const
 
 bool CAddonMgr::IsCompatible(const AddonInfoPtr& addonInfo) const
 {
+  if (!CScraper::IsSupported(*addonInfo))
+    return false;
+
   for (const auto& dependency : addonInfo->GetDependencies())
   {
     if (!dependency.optional)

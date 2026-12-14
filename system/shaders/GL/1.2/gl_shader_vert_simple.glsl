@@ -8,7 +8,7 @@
 
 #version 120
 
-attribute vec2 m_attrpos;
+attribute vec3 m_attrpos;
 attribute vec4 m_attrcol;
 attribute vec2 m_attrcord0;
 attribute vec2 m_attrcord1;
@@ -19,7 +19,7 @@ uniform mat4 m_matrix;
 
 void main()
 {
-  gl_Position = m_matrix * vec4(m_attrpos, 0., 1.);
+  gl_Position = m_matrix * vec4(m_attrpos, 1.);
   m_colour = m_attrcol;
   m_cord0 = m_attrcord0;
   m_cord1 = m_attrcord1;

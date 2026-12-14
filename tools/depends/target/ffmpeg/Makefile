@@ -3,7 +3,8 @@ include FFMPEG-VERSION
 DEPS = FFMPEG-VERSION Makefile ../../download-files.include \
                       CMakeLists.txt \
                       001-ffmpeg-all-libpostproc-plugin.patch \
-                      002-ffmpeg-libavutil-common-h-cpp11-constant-macros.patch
+                      002-ffmpeg-libavutil-common-h-cpp11-constant-macros.patch \
+                      008-ffmpeg-all-pgssubdec-use-caller-colorspace.patch
 
 BUILD_TYPE = Release
 ifeq ($(DEBUG_BUILD),yes)
@@ -14,7 +15,6 @@ CMAKE_ARGS=-DCMAKE_BUILD_TYPE=$(BUILD_TYPE) \
            -DCMAKE_MODULE_PATH="$(CMAKE_SOURCE_DIR)/cmake/modules;$(CMAKE_SOURCE_DIR)/cmake/modules/buildtools" \
            -DPKG_CONFIG_PATH=$(PREFIX)/lib/pkgconfig \
            -DCMAKE_INSTALL_PREFIX=$(PREFIX) \
-           -DFFMPEG_VER=$(VERSION) \
            -DENABLE_DAV1D=ON \
            -DEXTRA_FLAGS="$(FFMPEG_CONFIGURE_OPTIONS)"
 
@@ -26,7 +26,7 @@ endif
 ifeq ($(CROSS_COMPILING), yes)
   DEPS += ../../Makefile.include
   CMAKE_ARGS+= -DPKG_CONFIG_EXECUTABLE=$(NATIVEPREFIX)/bin/pkg-config \
-               -DCROSSCOMPILING=$(CROSS_COMPILING)
+               -DCROSSCOMPILING=$(CROSS_COMPILING) \
                -DCMAKE_AR=$(AR) \
                -DCMAKE_RANLIB=$(RANLIB) \
                -DCMAKE_STRIP=$(STRIP)
@@ -46,7 +46,7 @@ all: .installed-$(PLATFORM)
 	rm -rf $(PLATFORM); mkdir -p $(PLATFORM)/build
 	cd $(PLATFORM); $(ARCHIVE_TOOL) $(ARCHIVE_TOOL_FLAGS) $(TARBALLS_LOCATION)/$(ARCHIVE)
 	cd $(PLATFORM); cp ../CMakeLists.txt ./
-	cd $(PLATFORM); cp ../001-ffmpeg-all-libpostproc-plugin.patch ../002-ffmpeg-libavutil-common-h-cpp11-constant-macros.patch ./
+	cd $(PLATFORM); cp ../001-ffmpeg-all-libpostproc-plugin.patch ../002-ffmpeg-libavutil-common-h-cpp11-constant-macros.patch ../008-ffmpeg-all-pgssubdec-use-caller-colorspace.patch ./
 	cd $(PLATFORM)/build; $(CMAKE) $(CMAKE_ARGS) ..
 	touch $@
 

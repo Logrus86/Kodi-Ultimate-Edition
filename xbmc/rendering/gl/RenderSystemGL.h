@@ -13,7 +13,8 @@
 #include "utils/ColorUtils.h"
 #include "utils/Map.h"
 
-#include <map>
+#include <array>
+#include <cstddef>
 #include <memory>
 
 #include <fmt/format.h>
@@ -30,6 +31,9 @@ enum class ShaderMethodGL
   SM_FONTS_SHADER_CLIP,
   SM_TEXTURE_NOBLEND,
   SM_MULTI_BLENDCOLOR,
+  SM_FONTS_RGBA,
+  SM_FONTS_RGBA_SHADER_CLIP,
+  SM_STENCIL,
   SM_MAX
 };
 
@@ -56,6 +60,9 @@ private:
       {ShaderMethodGL::SM_FONTS_SHADER_CLIP, "fonts with vertex shader based clipping"},
       {ShaderMethodGL::SM_TEXTURE_NOBLEND, "texture no blending"},
       {ShaderMethodGL::SM_MULTI_BLENDCOLOR, "multi blend colour"},
+      {ShaderMethodGL::SM_FONTS_RGBA, "fonts rgba"},
+      {ShaderMethodGL::SM_FONTS_RGBA_SHADER_CLIP, "fonts rgba with vertex shader based clipping"},
+      {ShaderMethodGL::SM_STENCIL, "stencil only"},
   });
 
   static_assert(static_cast<size_t>(ShaderMethodGL::SM_MAX) == ShaderMethodGLMap.size(),
@@ -142,7 +149,13 @@ protected:
 
   GLint m_viewPort[4];
 
-  std::map<ShaderMethodGL, std::unique_ptr<CGLShader>> m_pShader;
+  std::unique_ptr<CGLShader>& Shader(ShaderMethodGL method)
+  {
+    return m_pShader[static_cast<std::size_t>(method)];
+  }
+
+  std::array<std::unique_ptr<CGLShader>, static_cast<std::size_t>(ShaderMethodGL::SM_MAX)>
+      m_pShader;
   ShaderMethodGL m_method = ShaderMethodGL::SM_DEFAULT;
   GLuint m_vertexArray = GL_NONE;
 };

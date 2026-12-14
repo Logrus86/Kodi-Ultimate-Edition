@@ -167,6 +167,11 @@ public:
   virtual void OnDeviceRemoved(void);
 
   /*!
+   * @brief Release the agent controller, which holds a reference to this peripheral.
+   */
+  void ReleaseControllerInput();
+
+  /*!
    * @brief Get all subdevices if this device is multifunctional.
    * @param subDevices The subdevices.
    */
@@ -320,6 +325,11 @@ public:
    * \param controller The new controller profile
    */
   virtual void SetControllerProfile(const KODI::GAME::ControllerPtr& controller);
+
+  /*!
+   * \brief Get how the peripheral is powered and how charged its battery is
+   */
+  virtual PeripheralBattery GetBattery() const;
 
 protected:
   virtual void ClearSettings(void);

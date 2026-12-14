@@ -648,7 +648,7 @@ bool CProcessInfo::IsSeeking()
 
 void CProcessInfo::SetStateRealtime(bool state)
 {
-  std::unique_lock lock(m_renderSection);
+  std::unique_lock lock(m_stateSection);
 
   m_realTimeStream = state;
 }
@@ -658,6 +658,34 @@ bool CProcessInfo::IsRealtimeStream()
   std::unique_lock lock(m_stateSection);
 
   return m_realTimeStream;
+}
+
+void CProcessInfo::SetRealtimeAudioPassthrough(bool allowed)
+{
+  std::unique_lock lock(m_stateSection);
+
+  m_realtimeAudioPassthrough = allowed;
+}
+
+bool CProcessInfo::IsRealtimeAudioPassthroughAllowed()
+{
+  std::unique_lock lock(m_stateSection);
+
+  return m_realtimeAudioPassthrough;
+}
+
+void CProcessInfo::SetStateStreaming(bool isStreaming)
+{
+  std::unique_lock lock(m_stateSection);
+
+  m_isStreaming = isStreaming;
+}
+
+bool CProcessInfo::IsStreaming()
+{
+  std::unique_lock lock(m_stateSection);
+
+  return m_isStreaming;
 }
 
 void CProcessInfo::SetSpeed(float speed)
@@ -745,7 +773,8 @@ float CProcessInfo::MaxTempoPlatform()
 
 bool CProcessInfo::IsTempoAllowed(float tempo)
 {
-  if (tempo > MinTempoPlatform() &&
+  if ((tempo > MinTempoPlatform() ||
+       tempo > CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_minTempo - 0.05f) &&
       (tempo < MaxTempoPlatform() ||
        tempo < CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_maxTempo + 0.05f))
     return true;

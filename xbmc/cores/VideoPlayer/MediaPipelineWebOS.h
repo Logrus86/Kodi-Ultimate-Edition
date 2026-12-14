@@ -45,14 +45,10 @@ class CDVDAudioCodec;
 class StarfishMediaAPIs;
 
 /**
- * \brief Lock-free cooperative gate for pausing a worker thread.
+ * \brief Cooperative gate for pausing a worker thread.
  *
- * The worker calls \ref Checkpoint() each loop iteration. If a pause has been
- * requested it blocks (via std::atomic::wait) until the requester releases.
- *
- * Other threads obtain a \ref Lock RAII guard which requests the pause, waits
- * for the worker to reach its checkpoint, and resumes the worker on
- * destruction.
+ * The worker calls \ref Checkpoint() each loop iteration. A \ref Lock serializes
+ * pause callers and waits until the worker is paused or no longer running.
  */
 class CWorkerGate
 {
@@ -63,13 +59,14 @@ public:
   class Lock
   {
   public:
-    explicit Lock(CWorkerGate& gate) : m_gate(gate) { m_gate.Pause(); }
+    explicit Lock(CWorkerGate& gate) : m_gate(gate), m_lock(gate.m_ownerMutex) { m_gate.Pause(); }
     ~Lock() { m_gate.Resume(); }
     Lock(const Lock&) = delete;
     Lock& operator=(const Lock&) = delete;
 
   private:
     CWorkerGate& m_gate;
+    std::lock_guard<std::mutex> m_lock;
   };
 
   /**
@@ -80,12 +77,13 @@ public:
    */
   void Checkpoint()
   {
-    if (m_pauseRequested.load(std::memory_order_acquire))
+    std::unique_lock lock(m_stateMutex);
+    if (m_pauseRequested)
     {
-      m_paused.store(true, std::memory_order_release);
-      m_paused.notify_all();
-      m_pauseRequested.wait(true, std::memory_order_acquire);
-      m_paused.store(false, std::memory_order_release);
+      m_paused = true;
+      m_condition.notify_all();
+      m_condition.wait(lock, [this] { return !m_pauseRequested; });
+      m_paused = false;
     }
   }
 
@@ -94,37 +92,41 @@ public:
    *
    * Ensures any thread blocked in Pause() is woken up.
    */
-  void OnExit()
-  {
-    m_paused.store(true, std::memory_order_release);
-    m_paused.notify_all();
-  }
+  void OnExit() { SetRunning(false); }
 
   /**
    * \brief Indicate whether the associated worker thread is running.
    *
-   * Must be set to \c true before the worker loop and \c false after.
+   * Set to \c true before the worker loop; \ref OnExit() clears it afterward.
    */
-  void SetRunning(const bool running) { m_running.store(running, std::memory_order_release); }
+  void SetRunning(const bool running)
+  {
+    const std::lock_guard lock(m_stateMutex);
+    m_running = running;
+    m_condition.notify_all();
+  }
 
 private:
   void Pause()
   {
-    m_pauseRequested.store(true, std::memory_order_release);
-    if (m_running.load(std::memory_order_acquire))
-      m_paused.wait(false, std::memory_order_acquire);
+    std::unique_lock lock(m_stateMutex);
+    m_pauseRequested = true;
+    m_condition.wait(lock, [this] { return !m_running || m_paused; });
   }
 
   void Resume()
   {
-    m_pauseRequested.store(false, std::memory_order_release);
-    m_pauseRequested.notify_all();
-    m_paused.store(false, std::memory_order_release);
+    const std::lock_guard lock(m_stateMutex);
+    m_pauseRequested = false;
+    m_condition.notify_all();
   }
 
-  std::atomic<bool> m_pauseRequested{false};
-  std::atomic<bool> m_paused{false};
-  std::atomic<bool> m_running{false};
+  std::mutex m_ownerMutex;
+  std::mutex m_stateMutex;
+  std::condition_variable m_condition;
+  bool m_pauseRequested{false};
+  bool m_paused{false};
+  bool m_running{false};
 };
 
 /**
@@ -156,12 +158,11 @@ public:
   ~CMediaPipelineWebOS() override;
 
   /**
-   * @brief Check if a codec is supported by the pipeline.
-   * @param codec AVCodecID to check.
-   * @param profile profile to check.
+   * @brief Check if a stream is supported by the pipeline.
+   * @param hint stream info to check.
    * @return True if supported, false otherwise.
    */
-  static bool Supports(AVCodecID codec, int profile);
+  static bool Supports(const CDVDStreamInfo& hint);
 
   /**
    * @brief Flush all pending video messages.
@@ -172,6 +173,24 @@ public:
    * @brief Flush all pending audio messages.
    */
   void FlushAudioMessages();
+
+  /**
+   * @brief Defer timeline initialization until the new file's first decodable video packet.
+   * Holds audio feeding until that packet establishes the pipeline decode position.
+   */
+  void PrepareForNewFile();
+
+  /**
+   * @brief Pause packet feeding while continuing to process control messages.
+   * Used across a stream replacement and its subsequent seek.
+   */
+  void SetFeedingPaused(bool paused);
+
+  /**
+   * @brief End playback and release the shared audio/video pipeline.
+   * @param sync Whether to wait for the unload notification.
+   */
+  void Close(bool sync);
 
   /**
    * @brief Open an audio stream using provided hints.
@@ -189,21 +208,25 @@ public:
 
   /**
    * @brief Close the audio stream.
-   * @param waitForBuffers If true, wait until buffers are processed.
    */
-  void CloseAudioStream(bool waitForBuffers);
+  void CloseAudioStream();
 
   /**
    * @brief Close the video stream.
-   * @param waitForBuffers If true, wait until buffers are processed.
    */
-  void CloseVideoStream(bool waitForBuffers);
+  void CloseVideoStream();
 
   /**
    * @brief Flush both audio and video pipelines.
    * @param sync If true, flush synchronously.
    */
   void Flush(bool sync);
+
+  /**
+   * @brief Discard queued packets and seek to a position in nanoseconds.
+   * Requests made before loading are applied before feeding starts.
+   */
+  void Seek(std::chrono::nanoseconds pts);
 
   /**
    * @brief Check if pipeline can accept more audio data.
@@ -354,6 +377,26 @@ protected:
   void ProcessAudio();
 
 private:
+  void SeekPipeline(std::chrono::nanoseconds pts);
+
+  /**
+   * @brief Establish the startup or seek position from the first decodable video packet.
+   */
+  void PreparePlaybackPosition(std::chrono::nanoseconds pts);
+
+  void ResetBuffers();
+  void ResetTiming();
+
+  /** @brief Notify VideoPlayer that both streams have started. */
+  void SendStartedMessages() const;
+
+  void SetDecodePosition(std::chrono::nanoseconds pts) const;
+  bool CanFeedAudio() const;
+  bool CanFeedVideo() const;
+  bool UpdatePlaybackPosition(std::chrono::nanoseconds pts);
+  void FinishSeekOnStateUpdate();
+  void PollPlaybackPosition();
+
   /**
    * @brief Send HDR metadata to media pipeline.
    * @param hint Stream information containing HDR details.
@@ -376,9 +419,10 @@ private:
   /**
    * @brief Feed an audio packet to the media API.
    * @param msg Demux packet wrapped in a CDVDMsg.
+   * @param queueFull Whether the audio queue was full before dequeuing the packet.
    * @return true if the packet was consumed, false if not.
    */
-  bool FeedAudioData(const std::shared_ptr<CDVDMsg>& msg);
+  bool FeedAudioData(const std::shared_ptr<CDVDMsg>& msg, bool queueFull);
 
   /**
    * @brief Configure and load media streams into the pipeline.
@@ -387,6 +431,14 @@ private:
    * @return True if loading succeeded.
    */
   bool Load(CDVDStreamInfo videoHint, CDVDStreamInfo audioHint);
+
+  /**
+   * @brief Updates the render picture from the video hint and (re)configures the renderer.
+   * @param videoHint Video stream information.
+   * @param fps Frame rate, 0 if unknown.
+   * @return True if the renderer was configured.
+   */
+  bool ConfigureRenderer(const CDVDStreamInfo& videoHint, double fps);
 
   /**
    * @brief Unloads the media pipeline for cleanup.
@@ -409,10 +461,10 @@ private:
   void SetupBitstreamConverter(CDVDStreamInfo& hint);
 
   /**
-   * @brief Updates ActiveAE volume setting based on current audio state.
-   * @param playing True if media is currently playing, false otherwise.
+   * @brief Claims the audio device for the pipeline or hands it back to ActiveAE.
+   * @param pipelineOwns True while the pipeline needs exclusive access to the audio device.
    */
-  void UpdateGUISounds(bool playing);
+  void RequestAudioDevice(bool pipelineOwns);
 
   /**
    * @brief Callback for media events.
@@ -479,6 +531,30 @@ private:
 
   static constexpr std::chrono::nanoseconds NO_PTS{-1};
 
+  enum class SeekState
+  {
+    NONE,
+    PENDING, // Waiting for SEEKDONE.
+    DONE, // Waiting for the following PLAYING or PAUSED state update.
+  };
+
+  struct AudioTiming
+  {
+    std::chrono::nanoseconds firstPts{NO_PTS};
+    std::chrono::nanoseconds fedPts{NO_PTS};
+  };
+
+  struct Timing
+  {
+    AudioTiming audio{};
+    std::chrono::nanoseconds fedVideoPts{NO_PTS};
+    std::chrono::nanoseconds feedPosition{NO_PTS};
+    bool settling{true}; // Until a position is accepted after a reset or seek.
+    // Starfish keeps reporting the pre-seek position until its state update after SEEKDONE.
+    SeekState seek{SeekState::NONE};
+    std::chrono::steady_clock::time_point seekStart{};
+  };
+
   std::condition_variable m_eventCondition;
   std::mutex m_eventMutex;
 
@@ -486,7 +562,10 @@ private:
   unsigned int m_webOSVersion{4};
   std::atomic<bool> m_stalled{false};
   std::atomic<bool> m_loaded{false};
-  std::atomic<bool> m_flushed{false};
+  std::atomic<bool> m_feedingPaused{false};
+  std::atomic<bool> m_pendingStart{false};
+  std::atomic<bool> m_pendingInitialPosition{false};
+  std::atomic<std::chrono::nanoseconds> m_pendingSeekPosition{NO_PTS};
   std::atomic<bool> m_subtitle{false};
   std::atomic<double> m_subtitleDelay{0.0};
   std::atomic<bool> m_needsTranscode{false};
@@ -514,14 +593,17 @@ private:
   CRenderManager& m_renderManager;
   CDVDClock& m_clock;
   CDVDOverlayContainer& m_overlayContainer;
-  bool m_hasAudio{true};
+  std::atomic<bool> m_hasAudio{true};
+
+  std::mutex m_audioDeviceMutex;
+  bool m_ownsAudioDevice{false};
 
   std::atomic<bool> m_videoClosed{true};
   std::atomic<bool> m_audioClosed{true};
 
-  std::atomic<std::chrono::nanoseconds> m_fedAudioPts{NO_PTS};
-  std::atomic<std::chrono::nanoseconds> m_fedVideoPts{NO_PTS};
-  std::atomic<bool> m_started{false};
+  mutable std::mutex m_timingMutex;
+  Timing m_timing{}; // Protected by m_timingMutex.
+  std::atomic<std::chrono::nanoseconds> m_lastRenderPts{NO_PTS};
 
   BitstreamStats m_audioStats{};
   BitstreamStats m_videoStats{};

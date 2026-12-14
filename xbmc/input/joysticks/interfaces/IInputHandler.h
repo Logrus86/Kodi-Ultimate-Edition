@@ -154,6 +154,17 @@ public:
                                 unsigned int motionTimeMs) = 0;
 
   /*!
+   * \brief The joystick's motion sensor has a new reading
+   *
+   * Motion sensors are reported by the driver and need no mapping.
+   *
+   * \param state The accelerometer and gyroscope reading
+   *
+   * \return True if the event was handled otherwise false
+   */
+  virtual bool OnMotion(const MotionState& state) { return false; }
+
+  /*!
    * \brief Called at the end of the frame that provided input
    */
   virtual void OnInputFrame() = 0;
@@ -161,7 +172,16 @@ public:
   // Input receiver interface
   void SetInputReceiver(IInputReceiver* receiver) { m_receiver = receiver; }
   void ResetInputReceiver(void) { m_receiver = nullptr; }
-  IInputReceiver* InputReceiver(void) { return m_receiver; }
+
+  /*!
+   * \brief The receiver that input can be sent back to
+   *
+   * A handler that is registered with a peripheral is given a receiver and
+   * answers with it. A handler that sits behind another one is never given
+   * one, and overrides this to answer with the receiver of the handler in
+   * front of it, so that callers can ask the handler they hold.
+   */
+  virtual IInputReceiver* InputReceiver(void) { return m_receiver; }
 
 private:
   IInputReceiver* m_receiver = nullptr;

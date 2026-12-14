@@ -68,10 +68,12 @@ public:
   void SetLastActive(const CDateTime& lastActive) override;
   KODI::GAME::ControllerPtr ControllerProfile() const override;
   void SetControllerProfile(const KODI::GAME::ControllerPtr& controller) override;
+  PeripheralBattery GetBattery() const override;
 
   bool OnButtonMotion(unsigned int buttonIndex, bool bPressed);
   bool OnHatMotion(unsigned int hatIndex, KODI::JOYSTICK::HAT_STATE state);
   bool OnAxisMotion(unsigned int axisIndex, float position);
+  void OnMotion(unsigned int motionAxis, float value);
   void OnInputFrame(void);
 
   // implementation of IDriverReceiver
@@ -112,6 +114,7 @@ public:
   void SetAxisCount(unsigned int axisCount) { m_axisCount = axisCount; }
   void SetMotorCount(unsigned int motorCount); // specialized to update m_features
   void SetSupportsPowerOff(bool bSupportsPowerOff); // specialized to update m_features
+  void SetBattery(const PeripheralBattery& battery);
 
 protected:
   void InitializeDeadzoneFiltering(KODI::JOYSTICK::IButtonMap& buttonMap);
@@ -133,7 +136,11 @@ protected:
   unsigned int m_axisCount = 0;
   unsigned int m_motorCount = 0;
   bool m_supportsPowerOff = false;
+  KODI::JOYSTICK::MotionState m_motion;
+  bool m_motionChanged = false;
+  bool m_motionNeutral = true; // Whether handlers last got neutral motion, or none
   CDateTime m_lastActive;
+  PeripheralBattery m_battery;
 
   // Input clients
   std::unique_ptr<KODI::KEYMAP::CKeymapHandling> m_appInput;
@@ -145,5 +152,6 @@ protected:
 
   // Synchronization parameters
   CCriticalSection m_handlerMutex;
+  mutable CCriticalSection m_batteryMutex;
 };
 } // namespace PERIPHERALS

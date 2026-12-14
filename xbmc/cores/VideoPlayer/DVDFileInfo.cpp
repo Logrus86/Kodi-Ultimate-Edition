@@ -13,15 +13,15 @@
 #include "FileItem.h"
 #include "FileItemList.h"
 #include "ServiceBroker.h"
+#include "VideoDecodeSession.h"
+#include "VideoHdrBitstream.h"
 #include "filesystem/StackDirectory.h"
 #include "guilib/Texture.h"
 #include "network/NetworkFileItemClassify.h"
-#include "pictures/Picture.h"
 #include "playlists/PlayListFileItemClassify.h"
 #include "pvr/utils/PVRStreamUtils.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/SettingsComponent.h"
-#include "utils/MemUtils.h"
 #include "utils/URIUtils.h"
 #include "utils/log.h"
 #include "video/VideoFileItemClassify.h"
@@ -31,22 +31,23 @@
 #endif
 #include "DVDCodecs/DVDFactoryCodec.h"
 #include "DVDCodecs/Video/DVDVideoCodec.h"
-#include "DVDCodecs/Video/DVDVideoCodecFFmpeg.h"
 #include "DVDDemuxers/DVDDemux.h"
-#include "DVDDemuxers/DVDDemuxUtils.h"
 #include "DVDDemuxers/DVDDemuxVobsub.h"
 #include "DVDDemuxers/DVDFactoryDemuxer.h"
 #include "DVDInputStreams/DVDFactoryInputStream.h"
 #include "Process/ProcessInfo.h"
-#include "TextureCache.h"
 #include "Util.h"
-#include "cores/FFmpeg.h"
+#include "VideoRenderers/VideoShaders/ToneMappers.h"
 #include "filesystem/File.h"
-#include "utils/LangCodeExpander.h"
 
-#include <cstdlib>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <vector>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -57,16 +58,20 @@ extern "C" {
 
 using namespace KODI;
 
-bool CDVDFileInfo::GetFileDuration(const std::string &path, int& duration)
+bool CDVDFileInfo::GetFileDuration(const std::string& path,
+                                   int& duration,
+                                   unsigned int fileFlags /* = 0 */)
 {
   std::unique_ptr<CDVDDemux> demux;
 
   CFileItem item(path, false);
-  auto input = CDVDFactoryInputStream::CreateInputStream(NULL, item);
+  auto input = CDVDFactoryInputStream::CreateInputStream(NULL, item, false, fileFlags);
   if (!input)
     return false;
 
-  if (!input->Open())
+  // A DVD can only be read through a navigator driven by a player, and the title that would
+  // give a meaningful duration is not known here anyway
+  if (input->IsStreamType(DVDSTREAM_TYPE_DVD) || !input->Open())
     return false;
 
   demux.reset(CDVDFactoryDemuxer::CreateDemuxer(input, true));
@@ -97,61 +102,161 @@ int DegreeToOrientation(int degrees)
 
 namespace
 {
-//! Seek to the thumbnail position (chapter start or one third in) and decode the
-//! first clean picture.
-bool SeekAndDecodeFirstPicture(CDVDDemux& demuxer,
-                               CDVDVideoCodec& codec,
-                               int videoStream,
-                               int chapterNumber,
-                               const std::string& redactPath,
-                               VideoPicture& picture,
-                               int& packetsTried)
+// The tone curve is ln(1 + k * nits) / ln(1 + k * peak) with
+// k = TONE_MAP_HIGHLIGHT_COMPRESSION / TONE_MAP_REFERENCE_WHITE. It is almost linear in the shadows
+// and logarithmic above, so the highlights keep their detail and the peak ends at white.
+//! Reference white of PQ content in nits, ITU-R BT.2408
+constexpr float TONE_MAP_REFERENCE_WHITE = 203.0f;
+//! The higher the value, the more the highlights are compressed
+constexpr float TONE_MAP_HIGHLIGHT_COMPRESSION = 3.0f;
+
+bool IsBT2020HDR(const VideoPicture& picture)
 {
-  const int nTotalLen = demuxer.GetStreamLength();
+  return picture.color_primaries == AVCOL_PRI_BT2020 &&
+         (picture.color_transfer == AVCOL_TRC_SMPTE2084 ||
+          picture.color_transfer == AVCOL_TRC_ARIB_STD_B67);
+}
 
-  const bool seekToChapter = chapterNumber > 0 && demuxer.GetChapterCount() > 0;
-  const int64_t nSeekTo =
-      seekToChapter ? demuxer.GetChapterPos(chapterNumber).count() : nTotalLen / 3;
+//! Linear light to the sRGB encoding, which has a linear segment near black.
+float LinearToSrgb(float linear)
+{
+  return linear <= 0.0031308f ? linear * 12.92f : 1.055f * std::pow(linear, 1.0f / 2.4f) - 0.055f;
+}
 
-  CLog::LogF(LOGDEBUG, "seeking to pos {}ms (total: {}ms) in {}", nSeekTo, nTotalLen, redactPath);
+//! Tone map a PQ or HLG BT.2020 picture to BT.709. libswscale's color management builds a 3D LUT
+//! for every source colorspace, which takes seconds on weak CPUs, so the scaled down picture
+//! is mapped pixel by pixel instead.
+bool ToneMapToTexture(const VideoPicture& picture,
+                      uint8_t* planes[],
+                      int stride[],
+                      CTexture& texture)
+{
+  const int width = static_cast<int>(texture.GetWidth());
+  const int height = static_cast<int>(texture.GetHeight());
 
-  if (!demuxer.SeekTime(static_cast<double>(nSeekTo), true))
+  SwsContext* context =
+      sws_getContext(picture.iWidth, picture.iHeight, picture.videoBuffer->GetFormat(), width,
+                     height, AV_PIX_FMT_RGB48, SWS_BILINEAR, nullptr, nullptr, nullptr);
+  if (!context)
     return false;
 
-  CDVDVideoCodec::VCReturn iDecoderState = CDVDVideoCodec::VC_NONE;
+  sws_setColorspaceDetails(context, sws_getCoefficients(picture.color_space),
+                           picture.color_range == 1 ? 1 : 0, sws_getCoefficients(AVCOL_SPC_BT709),
+                           1, 0, 1 << 16, 1 << 16);
+  std::vector<uint16_t> rgb(static_cast<size_t>(width) * height * 3);
+  uint8_t* src[4] = {planes[0], planes[1], planes[2], nullptr};
+  int srcStride[4] = {stride[0], stride[1], stride[2], 0};
+  uint8_t* dst[4] = {reinterpret_cast<uint8_t*>(rgb.data()), nullptr, nullptr, nullptr};
+  int dstStride[4] = {width * 6, 0, 0, 0};
+  const int rows = sws_scale(context, src, srcStride, 0, picture.iHeight, dst, dstStride);
+  sws_freeContext(context);
+  if (rows != height)
+    return false;
 
-  // num streams * 160 frames, should get a valid frame, if not abort.
-  for (int attemptsLeft = demuxer.GetNrOfStreams() * 160; attemptsLeft >= 0; attemptsLeft--)
+  constexpr int LUT_BITS = 12;
+  constexpr int LUT_SIZE = 1 << LUT_BITS;
+  const bool pq = picture.color_transfer == AVCOL_TRC_SMPTE2084;
+
+  // Linear light, 1.0 = 10000 nits for PQ and scene light for HLG
+  std::array<float, LUT_SIZE> toLinear;
+  // HLG OOTF of a 1000 nit display: one gain from the scene luminance for all channels
+  std::array<float, LUT_SIZE> hlgGain{};
+  for (int i = 0; i < LUT_SIZE; i++)
   {
-    DemuxPacket* pPacket = demuxer.Read();
-    packetsTried++;
-
-    if (!pPacket)
-      break;
-
-    if (pPacket->iStreamId != videoStream)
+    const double v = static_cast<double>(i) / (LUT_SIZE - 1);
+    if (pq)
     {
-      CDVDDemuxUtils::FreeDemuxPacket(pPacket);
-      continue;
+      constexpr double m1 = 2610.0 / 16384;
+      constexpr double m2 = 2523.0 / 32;
+      constexpr double c1 = 3424.0 / 4096;
+      constexpr double c2 = 2413.0 / 128;
+      constexpr double c3 = 2392.0 / 128;
+      const double p = std::pow(v, 1 / m2);
+      toLinear[i] = static_cast<float>(std::pow(std::max(p - c1, 0.0) / (c2 - c3 * p), 1 / m1));
     }
-
-    codec.AddData(*pPacket);
-    CDVDDemuxUtils::FreeDemuxPacket(pPacket);
-
-    iDecoderState = CDVDVideoCodec::VC_NONE;
-    while (iDecoderState == CDVDVideoCodec::VC_NONE)
+    else
     {
-      iDecoderState = codec.GetPicture(&picture);
-    }
-
-    if (iDecoderState == CDVDVideoCodec::VC_PICTURE)
-    {
-      if (!(picture.iFlags & DVP_FLAG_DROPPED))
-        break;
+      // Inverse OETF
+      constexpr double a = 0.17883277;
+      constexpr double b = 0.28466892;
+      constexpr double c = 0.55991073;
+      const double e = v <= 0.5 ? v * v / 3 : (std::exp((v - c) / a) + b) / 12;
+      toLinear[i] = static_cast<float>(std::min(e, 1.0));
+      hlgGain[i] = static_cast<float>(0.1 * std::pow(v, 0.2));
     }
   }
 
-  return iDecoderState == CDVDVideoCodec::VC_PICTURE && !(picture.iFlags & DVP_FLAG_DROPPED);
+  // Metadata can be missing or wrong, keep the peak in the range HDR masters are graded in
+  const float peak = std::clamp(
+      pq ? CToneMappers::GetPeakLuminanceValue(picture.hasDisplayMetadata, picture.displayMetadata,
+                                               picture.hasLightMetadata, picture.lightMetadata)
+         : 1000.0f,
+      1000.0f, 10000.0f);
+
+  const float logPeak =
+      std::log1p(TONE_MAP_HIGHLIGHT_COMPRESSION * peak / TONE_MAP_REFERENCE_WHITE);
+  // Indexed by the square root of the light relative to the peak, for precision in the shadows
+  std::array<float, LUT_SIZE> toTone;
+  std::array<uint8_t, LUT_SIZE> toDisplay;
+  for (int i = 0; i < LUT_SIZE; i++)
+  {
+    const float s = static_cast<float>(i) / (LUT_SIZE - 1);
+    const float nits = s * s * peak;
+    toTone[i] =
+        std::log1p(TONE_MAP_HIGHLIGHT_COMPRESSION * nits / TONE_MAP_REFERENCE_WHITE) / logPeak;
+    toDisplay[i] = static_cast<uint8_t>(std::lround(LinearToSrgb(s * s) * 255.0f));
+  }
+
+  const auto display = [&toDisplay](float linear)
+  {
+    const float s = std::sqrt(std::clamp(linear, 0.0f, 1.0f));
+    return toDisplay[static_cast<int>(s * (LUT_SIZE - 1) + 0.5f)];
+  };
+
+  const auto tone = [&toTone](float relative)
+  {
+    const float s = std::sqrt(std::clamp(relative, 0.0f, 1.0f));
+    return toTone[static_cast<int>(s * (LUT_SIZE - 1) + 0.5f)];
+  };
+
+  const float toRelative = 10000.0f / peak;
+
+  for (int y = 0; y < height; y++)
+  {
+    const uint16_t* in = rgb.data() + static_cast<size_t>(y) * width * 3;
+    uint8_t* out = texture.GetPixels() + static_cast<size_t>(y) * texture.GetPitch();
+    for (int x = 0; x < width; x++, in += 3, out += 4)
+    {
+      float r = toLinear[in[0] >> (16 - LUT_BITS)];
+      float g = toLinear[in[1] >> (16 - LUT_BITS)];
+      float b = toLinear[in[2] >> (16 - LUT_BITS)];
+      float luma = 0.2627f * r + 0.6780f * g + 0.0593f * b;
+      float gain = 1.0f;
+      if (!pq)
+      {
+        gain = hlgGain[static_cast<int>(luma * (LUT_SIZE - 1) + 0.5f)];
+        luma *= gain;
+      }
+      // Tone map the luminance and scale the color with it, which keeps the ratios between
+      // the channels. A curve applied per channel lifts a small channel more than a bright
+      // one and turns the color pale.
+      if (luma > 0.0f)
+        gain *= tone(luma * toRelative) / luma;
+      r *= gain;
+      g *= gain;
+      b *= gain;
+      // BT.2020 to BT.709 primaries
+      const float red = 1.6605f * r - 0.5876f * g - 0.0728f * b;
+      const float green = -0.1246f * r + 1.1329f * g - 0.0083f * b;
+      const float blue = -0.0182f * r - 0.1006f * g + 1.1187f * b;
+      // No gamut mapping: components below black or above white are clipped
+      out[0] = display(blue);
+      out[1] = display(green);
+      out[2] = display(red);
+      out[3] = 0xff;
+    }
+  }
+  return true;
 }
 
 //! Convert a decoded picture to a BGRA texture sized for the thumbnail cache.
@@ -177,7 +282,30 @@ std::unique_ptr<CTexture> PictureToTexture(const VideoPicture& picture, const CD
 
   bool converted = false;
 
+  if (IsBT2020HDR(picture))
+    converted = ToneMapToTexture(picture, planes, stride, *result);
+
 #if LIBSWSCALE_BUILD >= AV_VERSION_INT(9, 0, 100)
+  // color management builds a 3D LUT per call, which takes seconds on ARM, so keep it for
+  // PQ, HLG and gamuts other than BT.709 and BT.601 that the tone mapping above did not convert
+  bool colorManaged = picture.color_transfer == AVCOL_TRC_SMPTE2084 ||
+                      picture.color_transfer == AVCOL_TRC_ARIB_STD_B67;
+  switch (picture.color_primaries)
+  {
+    case AVCOL_PRI_RESERVED0:
+    case AVCOL_PRI_BT709:
+    case AVCOL_PRI_UNSPECIFIED:
+    case AVCOL_PRI_RESERVED:
+    case AVCOL_PRI_BT470BG:
+    case AVCOL_PRI_SMPTE170M:
+    case AVCOL_PRI_SMPTE240M:
+      break;
+    default:
+      colorManaged = true;
+      break;
+  }
+
+  if (!converted && colorManaged)
   {
     AVFrame* srcFrame = av_frame_alloc();
     AVFrame* dstFrame = av_frame_alloc();
@@ -240,7 +368,7 @@ std::unique_ptr<CTexture> PictureToTexture(const VideoPicture& picture, const CD
   {
     struct SwsContext* context =
         sws_getContext(picture.iWidth, picture.iHeight, picture.videoBuffer->GetFormat(), nWidth,
-                       nHeight, AV_PIX_FMT_BGRA, SWS_FAST_BILINEAR, NULL, NULL, NULL);
+                       nHeight, AV_PIX_FMT_BGRA, SWS_BILINEAR, NULL, NULL, NULL);
 
     if (context)
     {
@@ -252,9 +380,12 @@ std::unique_ptr<CTexture> PictureToTexture(const VideoPicture& picture, const CD
       int srcStride[] = {stride[0], stride[1], stride[2], 0};
       uint8_t* dst[] = {result->GetPixels(), 0, 0, 0};
       int dstStride[] = {static_cast<int>(result->GetPitch()), 0, 0, 0};
-      sws_scale(context, src, srcStride, 0, picture.iHeight, dst, dstStride);
+      const int rows = sws_scale(context, src, srcStride, 0, picture.iHeight, dst, dstStride);
       sws_freeContext(context);
-      converted = true;
+      if (rows > 0)
+        converted = true;
+      else
+        CLog::LogF(LOGWARNING, "sws_scale failed ({}), no thumbnail", rows);
     }
   }
 
@@ -263,6 +394,7 @@ std::unique_ptr<CTexture> PictureToTexture(const VideoPicture& picture, const CD
 
   return result;
 }
+
 } // namespace
 
 std::unique_ptr<CTexture> CDVDFileInfo::ExtractThumbToTexture(const CFileItem& fileItem,
@@ -274,78 +406,26 @@ std::unique_ptr<CTexture> CDVDFileInfo::ExtractThumbToTexture(const CFileItem& f
   const std::string redactPath = CURL::GetRedacted(fileItem.GetPath());
   auto start = std::chrono::steady_clock::now();
 
-  CFileItem item(fileItem);
-  item.SetMimeTypeForInternetFile();
-  auto pInputStream = CDVDFactoryInputStream::CreateInputStream(NULL, item);
-  if (!pInputStream)
-  {
-    CLog::Log(LOGERROR, "InputStream: Error creating stream for {}", redactPath);
+  std::optional<VideoDecodeSession> session =
+      OpenVideoDecodeSession(fileItem, CODEC_FORCE_SOFTWARE, redactPath);
+  if (!session)
     return {};
-  }
-
-  if (!pInputStream->Open())
-  {
-    CLog::Log(LOGERROR, "InputStream: Error opening, {}", redactPath);
-    return {};
-  }
-
-  std::unique_ptr<CDVDDemux> demuxer{CDVDFactoryDemuxer::CreateDemuxer(pInputStream, true)};
-  if (!demuxer)
-  {
-    CLog::LogF(LOGERROR, "Error creating demuxer");
-    return {};
-  }
-
-  int nVideoStream = -1;
-  int64_t demuxerId = -1;
-  for (CDemuxStream* pStream : demuxer->GetStreams())
-  {
-    if (pStream)
-    {
-      // ignore if it's a picture attachment (e.g. jpeg artwork)
-      // assume the first video stream is the one we want, ie the base layer in DV DTDL files
-      if (pStream->type == StreamType::VIDEO && !(pStream->flags & AV_DISPOSITION_ATTACHED_PIC) &&
-          nVideoStream == -1)
-      {
-        nVideoStream = pStream->uniqueId;
-        demuxerId = pStream->demuxerId;
-      }
-      else
-        demuxer->EnableStream(pStream->demuxerId, pStream->uniqueId, false);
-    }
-  }
 
   int packetsTried = 0;
 
   std::unique_ptr<CTexture> result{};
-  if (nVideoStream != -1)
-  {
-    std::unique_ptr<CProcessInfo> pProcessInfo(CProcessInfo::CreateInstance());
-    std::vector<AVPixelFormat> pixFmts;
-    pixFmts.push_back(AV_PIX_FMT_YUV420P);
-    pixFmts.push_back(AV_PIX_FMT_YUV420P10);
-    pixFmts.push_back(AV_PIX_FMT_YUV422P);
-    pixFmts.push_back(AV_PIX_FMT_YUV422P10);
-    pixFmts.push_back(AV_PIX_FMT_YUV444P);
-    pixFmts.push_back(AV_PIX_FMT_YUV444P10);
-    pProcessInfo->SetPixFormats(pixFmts);
+  // Thumbnail position: the chapter start, or one third in
+  const int nTotalLen = session->demuxer->GetStreamLength();
+  const bool seekToChapter = chapterNumber > 0 && session->demuxer->GetChapterCount() > 0;
+  const int64_t nSeekTo =
+      seekToChapter ? session->demuxer->GetChapterPos(chapterNumber).count() : nTotalLen / 3;
 
-    CDVDStreamInfo hint(*demuxer->GetStream(demuxerId, nVideoStream), true);
-    hint.codecOptions = CODEC_FORCE_SOFTWARE;
-
-    std::unique_ptr<CDVDVideoCodec> pVideoCodec =
-        CDVDFactoryCodec::CreateVideoCodec(hint, *pProcessInfo);
-
-    if (pVideoCodec)
-    {
-      VideoPicture picture = {};
-      if (SeekAndDecodeFirstPicture(*demuxer, *pVideoCodec, nVideoStream, chapterNumber, redactPath,
-                                    picture, packetsTried))
-        result = PictureToTexture(picture, hint);
-      else
-        CLog::LogF(LOGDEBUG, "decode failed in {} after {} packets.", redactPath, packetsTried);
-    }
-  }
+  VideoPicture picture = {};
+  if (SeekAndDecodePictureAt(*session->demuxer, *session->codec, session->videoStream, nSeekTo,
+                             redactPath, picture, packetsTried))
+    result = PictureToTexture(picture, session->hint);
+  else
+    CLog::LogF(LOGDEBUG, "decode failed in {} after {} packets.", redactPath, packetsTried);
 
   auto end = std::chrono::steady_clock::now();
   auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
@@ -373,19 +453,35 @@ bool CDVDFileInfo::CanExtract(const CFileItem& fileItem)
       fileItem.IsDiscImage() || VIDEO::IsDVDFile(fileItem, false, true))
     return false;
 
-  // For HTTP/FTP we only allow extraction when on a LAN
-  if (URIUtils::IsRemote(fileItem.GetPath()) && !URIUtils::IsOnLAN(fileItem.GetPath()) &&
-      (URIUtils::IsFTP(fileItem.GetPath()) || URIUtils::IsHTTP(fileItem.GetPath())))
+  // A resolved disc item keeps the disc file in its path while its dynpath is the bluray://
+  // playlist, so the checks above (which look at one or the other) can miss it
+  if (URIUtils::IsBlurayPath(fileItem.GetDynPath()) ||
+      URIUtils::IsOpticalMediaFile(fileItem.GetPath()) || URIUtils::IsDiscImage(fileItem.GetPath()))
     return false;
 
-  return true;
+  // ..nor from a stack still holding unresolved disc parts.
+  // A stack of bluray:// playlists is extractable and DemuxerToStreamDetails() sums their durations
+  if (URIUtils::IsDiscImageStack(fileItem.GetDynPath()))
+    return false;
+
+  return IsExtractableLocation(fileItem.GetPath());
+}
+
+bool CDVDFileInfo::IsExtractableLocation(const std::string& path)
+{
+  // For HTTP/FTP we only allow extraction when on a LAN
+  return !URIUtils::IsRemote(path) || URIUtils::IsOnLAN(path) ||
+         (!URIUtils::IsFTP(path) && !URIUtils::IsHTTP(path));
 }
 
 /**
  * \brief Open the item pointed to by pItem and extract streamdetails
  * \return true if the stream details have changed
  */
-bool CDVDFileInfo::GetFileStreamDetails(CFileItem *pItem)
+bool CDVDFileInfo::GetFileStreamDetails(CFileItem* pItem,
+                                        int listingFlags /* = 0 */,
+                                        CStreamDetails* probed /* = nullptr */,
+                                        unsigned int fileFlags /* = 0 */)
 {
   if (!pItem)
     return false;
@@ -397,6 +493,14 @@ bool CDVDFileInfo::GetFileStreamDetails(CFileItem *pItem)
   if (pItem->HasVideoInfoTag())
     strFileNameAndPath = pItem->GetVideoInfoTag()->m_strFileNameAndPath;
 
+  // An add-on's url can only be opened once resolved, which only the dynpath holds
+  if (URIUtils::IsPlugin(strFileNameAndPath))
+  {
+    if (pItem->GetDynPath() == pItem->GetPath())
+      return false;
+    strFileNameAndPath = pItem->GetDynPath();
+  }
+
   if (strFileNameAndPath.empty())
     strFileNameAndPath = pItem->GetDynPath();
 
@@ -406,7 +510,7 @@ bool CDVDFileInfo::GetFileStreamDetails(CFileItem *pItem)
 
   CFileItem item(playablePath, false);
   item.SetMimeTypeForInternetFile();
-  auto pInputStream = CDVDFactoryInputStream::CreateInputStream(NULL, item);
+  auto pInputStream = CDVDFactoryInputStream::CreateInputStream(NULL, item, false, fileFlags);
   if (!pInputStream)
     return false;
 
@@ -415,13 +519,20 @@ bool CDVDFileInfo::GetFileStreamDetails(CFileItem *pItem)
     return false;
   }
 
-  CDVDDemux *pDemuxer = CDVDFactoryDemuxer::CreateDemuxer(pInputStream, true);
+  CDVDDemux* pDemuxer = CDVDFactoryDemuxer::CreateDemuxer(pInputStream, true);
   if (pDemuxer)
   {
-    bool retVal = DemuxerToStreamDetails(pInputStream, pDemuxer, pItem->GetVideoInfoTag()->m_streamDetails, strFileNameAndPath);
+    // Filled locally and published once, as the item may be shown while its streams are probed
+    CStreamDetails details;
+    bool retVal =
+        DemuxerToStreamDetails(pInputStream, pDemuxer, details, strFileNameAndPath, fileFlags);
+    if (probed)
+      *probed = details;
 
     if (!pInputStream->IsStreamType(DVDSTREAM_TYPE_PVRMANAGER))
-      ProcessExternalSubtitles(pItem);
+      ProcessExternalSubtitles(*pItem, details, listingFlags);
+
+    pItem->GetVideoInfoTag()->m_streamDetails = details;
 
     delete pDemuxer;
     return retVal;
@@ -441,87 +552,44 @@ bool CDVDFileInfo::DemuxerToStreamDetails(const std::shared_ptr<CDVDInputStream>
   for (unsigned int i = 0; i < subs.size(); i++)
   {
     CStreamDetailSubtitle* sub = new CStreamDetailSubtitle();
-    sub->m_strLanguage = subs[i].m_strLanguage;
+    sub->m_language = subs[i].m_language;
+    sub->m_flags = subs[i].m_flags;
+    sub->SetSource(CStreamDetail::MEDIA);
     details.AddStream(sub);
     result = true;
   }
   return result;
 }
 
-static bool GetDetailsFromFrame(CDemuxStreamVideo* stream,
-                                CDVDDemux* demuxer,
-                                CStreamDetailVideo& vDetail)
+//! Decodes the first keyframe at the probe's place, the decoder skipping every other picture, or the
+//! first usable picture when the keyframe gives none.
+//! \param hint the stream's, taken before any of its packets are read
+static bool GetDetailsFromKeyframe(CDVDStreamInfo& hint,
+                                   int videoStream,
+                                   CDVDDemux* demuxer,
+                                   const std::string& redactPath,
+                                   CStreamDetailVideo& vDetail)
 {
   std::unique_ptr<CProcessInfo> processInfo(CProcessInfo::CreateInstance());
-  std::vector<AVPixelFormat> pixFmts;
-
-  pixFmts.push_back(AV_PIX_FMT_YUV420P);
+  // Only the picture's side data is read, so it is taken in the decoder's own format
+  std::vector<AVPixelFormat> pixFmts{AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUV420P10,
+                                     AV_PIX_FMT_YUV422P, AV_PIX_FMT_YUV422P10,
+                                     AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUV444P10};
   processInfo->SetPixFormats(pixFmts);
 
-  CDVDStreamInfo hint(*stream, true);
-  hint.codecOptions = CODEC_FORCE_SOFTWARE;
-
-  std::unique_ptr<CDVDVideoCodec> videoCodec =
-      CDVDFactoryCodec::CreateVideoCodec(hint, *processInfo);
-  if (!videoCodec)
+  const auto openCodec = [&](int codecOptions)
   {
-    CLog::LogF(LOGERROR, "Unable to create video codec to retrieve HDR details");
-    return false;
-  }
+    hint.codecOptions = CODEC_FORCE_SOFTWARE | codecOptions;
+    return CDVDFactoryCodec::CreateVideoCodec(hint, *processInfo);
+  };
 
-  int totalLen_ms = demuxer->GetStreamLength();
-  int seekTo_ms = totalLen_ms / 5;
-
-  CLog::LogF(LOGDEBUG, "seeking to pos {} ms (total: {} ms)", seekTo_ms, totalLen_ms);
-
-  if (!demuxer->SeekTime(static_cast<double>(seekTo_ms), true))
-  {
-    CLog::LogF(LOGERROR, "Unable to seek to pos {} ms", seekTo_ms);
-    return false;
-  }
-
-  CDVDVideoCodec::VCReturn decoderState = CDVDVideoCodec::VC_NONE;
-
+  std::unique_ptr<CDVDVideoCodec> videoCodec;
   VideoPicture picture = {};
-
-  // num streams * 160 frames, should get a valid frame, if not abort.
-  int abort_index = demuxer->GetNrOfStreams() * 160;
-
-  do
+  int packetsTried = 0;
+  if (!SeekAndDecodeKeyframeAt(*demuxer, openCodec, videoStream, demuxer->GetStreamLength() / 5,
+                               redactPath, videoCodec, picture, packetsTried))
   {
-    DemuxPacket* packet = demuxer->Read();
-
-    if (!packet)
-      break;
-
-    if (packet->iStreamId != stream->uniqueId)
-    {
-      CDVDDemuxUtils::FreeDemuxPacket(packet);
-      continue;
-    }
-
-    videoCodec->AddData(*packet);
-    CDVDDemuxUtils::FreeDemuxPacket(packet);
-
-    decoderState = CDVDVideoCodec::VC_NONE;
-    int maxSeeks = 50;
-    while (maxSeeks > 0 && decoderState == CDVDVideoCodec::VC_NONE)
-    {
-      decoderState = videoCodec->GetPicture(&picture);
-      maxSeeks--;
-    }
-
-    if (decoderState == CDVDVideoCodec::VC_PICTURE)
-    {
-      if (!(picture.iFlags & DVP_FLAG_DROPPED))
-        break;
-    }
-
-  } while (abort_index--);
-
-  if (decoderState != CDVDVideoCodec::VC_PICTURE || (picture.iFlags & DVP_FLAG_DROPPED))
-  {
-    CLog::LogF(LOGERROR, "Decoder couldn't find valid picture");
+    CLog::LogF(LOGERROR, "no picture decoded after {} packets", packetsTried);
     return false;
   }
 
@@ -532,16 +600,110 @@ static bool GetDetailsFromFrame(CDemuxStreamVideo* stream,
   return true;
 }
 
+bool CDVDFileInfo::SetStreamHdrDetails(const CDemuxStreamVideo& stream, CStreamDetailVideo& details)
+{
+  details.m_strHdrType = CStreamDetails::HdrTypeToString(stream.hdr_type);
+  if (stream.hdr_type == StreamHdrType::HDR_TYPE_DOLBYVISION)
+  {
+    details.m_strHdrDetail =
+        stream.dovi.dv_profile == 0 ? "" : std::to_string(static_cast<int>(stream.dovi.dv_profile));
+    // distinguish HDR10 from HLG base
+    if (stream.dovi.dv_profile == 8)
+    {
+      details.m_strHdrDetail += ".";
+      details.m_strHdrDetail +=
+          std::to_string(static_cast<int>(stream.dovi.dv_bl_signal_compatibility_id));
+      if (stream.dovi.dv_bl_signal_compatibility_id == 4)
+        details.m_strHdrTypeAlt = "hlg";
+    }
+  }
+  return stream.hdr_type != StreamHdrType::HDR_TYPE_NONE &&
+         stream.hdr_type != StreamHdrType::HDR_TYPE_HLG && stream.dovi.dv_profile != 5 &&
+         stream.dovi.dv_profile <= 10 && details.m_strHdrTypeAlt != "hlg";
+}
+
+bool CDVDFileInfo::SetPictureHdrDetails(const CDemuxStreamVideo& stream,
+                                        const std::string& redactPath,
+                                        const VideoPacketReader& readPackets,
+                                        CStreamDetailVideo& details)
+{
+  // The enhancement layer of profile 7 is told by the decoded keyframe, from its RPU
+  if (details.m_strHdrDetail.find("7") != std::string::npos ||
+      !KODI::VIDEO::CanReadKeyframeHdr10Plus(stream.codec))
+    return false;
+
+  // The demuxer may replace the stream while its packets are read (CDVDDemuxFFmpeg::Read(), when
+  // its size changes), so nothing of it is used once they are
+  const StreamHdrType streamHdrType = stream.hdr_type;
+  const AVCodecID codec = stream.codec;
+  const std::vector<uint8_t> extraData(stream.extraData.GetData(),
+                                       stream.extraData.GetData() + stream.extraData.GetSize());
+  std::optional<bool> hdr10Plus;
+  readPackets(
+      [&](const DemuxPacket& keyframe)
+      {
+        hdr10Plus = KODI::VIDEO::KeyframeHasHdr10Plus(codec, extraData, keyframe);
+        return false;
+      });
+  if (!hdr10Plus)
+  {
+    CLog::LogF(LOGDEBUG, "the keyframe's packet of {} doesn't tell its HDR details, decoding it",
+               redactPath);
+    return false;
+  }
+
+  // The decoder's picture has the stream's HDR type, and HDR10+ from its metadata
+  StreamHdrType hdrType = streamHdrType;
+  StreamHdrType hdrTypeAlt = StreamHdrType::HDR_TYPE_NONE;
+  if (*hdr10Plus && hdrType == StreamHdrType::HDR_TYPE_HDR10)
+    hdrType = StreamHdrType::HDR_TYPE_HDR10PLUS;
+  else if (*hdr10Plus && hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
+    hdrTypeAlt = StreamHdrType::HDR_TYPE_HDR10PLUS;
+
+  details.m_strHdrType = CStreamDetails::HdrTypeToString(hdrType);
+  details.m_strHdrTypeAlt = CStreamDetails::HdrTypeToString(hdrTypeAlt);
+  CLog::LogF(LOGDEBUG, "read the HDR details of {} from its keyframe's packet", redactPath);
+  return true;
+}
+
+//! Reads what GetDetailsFromKeyframe() tells from the keyframe's packet, without decoding it.
+//! False when the packet doesn't tell.
+static bool GetDetailsFromBitstream(CDemuxStreamVideo* stream,
+                                    CDVDDemux* demuxer,
+                                    const std::string& redactPath,
+                                    CStreamDetailVideo& vDetail)
+{
+#if defined(TARGET_DARWIN_TVOS)
+  // The decoder gives a picture of Dolby Vision with an HDR10 base layer the HDR10 type
+  // (CDVDVideoCodecFFmpeg::GetPictureCommon()), so such a stream is decoded
+  if (stream->hdr_type == StreamHdrType::HDR_TYPE_DOLBYVISION && stream->dovi.dv_profile == 8 &&
+      stream->dovi.dv_bl_signal_compatibility_id == 1)
+    return false;
+#endif
+
+  const int videoStream = stream->uniqueId;
+  const auto readPackets = [&](const std::function<bool(const DemuxPacket&)>& take)
+  {
+    int packetsTried = 0;
+    SeekAndReadVideoPackets(*demuxer, videoStream, demuxer->GetStreamLength() / 5, redactPath,
+                            packetsTried, take);
+  };
+  return CDVDFileInfo::SetPictureHdrDetails(*stream, redactPath, readPackets, vDetail);
+}
+
 /* returns true if details have been added */
 bool CDVDFileInfo::DemuxerToStreamDetails(const std::shared_ptr<CDVDInputStream>& pInputStream,
                                           CDVDDemux* pDemux,
                                           CStreamDetails& details,
-                                          const std::string& path)
+                                          const std::string& path,
+                                          unsigned int fileFlags)
 {
   bool retVal = false;
   details.Reset();
 
   const CURL pathToUrl(path);
+  // How long the parts of a stack after the first last, which every video stream lasts too
+  std::optional<int> otherPartsDuration;
   for (CDemuxStream* stream : pDemux->GetStreams())
   {
     if (stream->type == StreamType::VIDEO && !(stream->flags & AV_DISPOSITION_ATTACHED_PIC))
@@ -556,46 +718,39 @@ bool CDVDFileInfo::DemuxerToStreamDetails(const std::shared_ptr<CDVDInputStream>
       p->m_strCodec = pDemux->GetStreamCodecName(stream->demuxerId, stream->uniqueId);
       p->m_iDuration = pDemux->GetStreamLength();
       p->m_strStereoMode = vstream->stereo_mode;
-      p->m_strLanguage = vstream->language;
-      p->m_strHdrType = CStreamDetails::HdrTypeToString(vstream->hdr_type);
-      if (vstream->hdr_type == StreamHdrType::HDR_TYPE_DOLBYVISION)
-      {
-        p->m_strHdrDetail = vstream->dovi.dv_profile == 0
-                                ? ""
-                                : std::to_string(static_cast<int>(vstream->dovi.dv_profile));
-        // distinguish HDR10 from HLG base
-        if (vstream->dovi.dv_profile == 8)
-        {
-          p->m_strHdrDetail += ".";
-          p->m_strHdrDetail +=
-              std::to_string(static_cast<int>(vstream->dovi.dv_bl_signal_compatibility_id));
-          if (vstream->dovi.dv_bl_signal_compatibility_id == 4)
-            p->m_strHdrTypeAlt = "hlg";
-        }
-      }
+      p->m_language = vstream->language;
       // look for DV EL type and/or hdr10+
-      if (vstream->hdr_type != StreamHdrType::HDR_TYPE_NONE &&
-          vstream->hdr_type != StreamHdrType::HDR_TYPE_HLG && vstream->dovi.dv_profile != 5 &&
-          vstream->dovi.dv_profile <= 10 && p->m_strHdrTypeAlt != "hlg")
+      if (SetStreamHdrDetails(*vstream, *p))
       {
-        if (!GetDetailsFromFrame(vstream, pDemux, *p))
-          CLog::LogF(LOGERROR, "Failed to get HDR details from frame");
+        const std::string redactPath = CURL::GetRedacted(path);
+        // Reading the packets may replace the stream, so the decoder's hint is taken first
+        CDVDStreamInfo hint(*vstream, true);
+        const int videoStream = vstream->uniqueId;
+        if (!GetDetailsFromBitstream(vstream, pDemux, redactPath, *p) &&
+            !GetDetailsFromKeyframe(hint, videoStream, pDemux, redactPath, *p))
+          CLog::LogF(LOGERROR, "Failed to get HDR details from the keyframe");
       }
+      p->SetSource(CStreamDetail::MEDIA);
 
       // stack handling
       if (URIUtils::IsStack(path))
       {
-        CFileItemList files;
-        XFILE::CStackDirectory stack;
-        stack.GetDirectory(pathToUrl, files);
-
-        // skip first path as we already know the duration
-        for (int i = 1; i < files.Size(); i++)
+        if (!otherPartsDuration)
         {
-           int duration = 0;
-           if (CDVDFileInfo::GetFileDuration(files[i]->GetDynPath(), duration))
-             p->m_iDuration = p->m_iDuration + duration;
+          CFileItemList files;
+          XFILE::CStackDirectory stack;
+          stack.GetDirectory(pathToUrl, files);
+
+          // skip first path as we already know the duration
+          otherPartsDuration = 0;
+          for (int i = 1; i < files.Size(); i++)
+          {
+            int duration = 0;
+            if (CDVDFileInfo::GetFileDuration(files[i]->GetDynPath(), duration, fileFlags))
+              *otherPartsDuration += duration;
+          }
         }
+        p->m_iDuration = p->m_iDuration + *otherPartsDuration;
       }
 
       // finally, calculate seconds
@@ -625,8 +780,10 @@ bool CDVDFileInfo::DemuxerToStreamDetails(const std::shared_ptr<CDVDInputStream>
     {
       CStreamDetailAudio *p = new CStreamDetailAudio();
       p->m_iChannels = static_cast<CDemuxStreamAudio*>(stream)->iChannels;
-      p->m_strLanguage = stream->language;
+      p->m_language = stream->language;
       p->m_strCodec = pDemux->GetStreamCodecName(stream->demuxerId, stream->uniqueId);
+      p->m_flags = stream->flags;
+      p->SetSource(CStreamDetail::MEDIA);
       details.AddStream(p);
       retVal = true;
     }
@@ -634,7 +791,9 @@ bool CDVDFileInfo::DemuxerToStreamDetails(const std::shared_ptr<CDVDInputStream>
     else if (stream->type == StreamType::SUBTITLE)
     {
       CStreamDetailSubtitle *p = new CStreamDetailSubtitle();
-      p->m_strLanguage = stream->language;
+      p->m_language = stream->language;
+      p->m_flags = stream->flags;
+      p->SetSource(CStreamDetail::MEDIA);
       details.AddStream(p);
       retVal = true;
     }
@@ -657,12 +816,24 @@ bool CDVDFileInfo::DemuxerToStreamDetails(const std::shared_ptr<CDVDInputStream>
   return retVal;
 }
 
-void CDVDFileInfo::ProcessExternalSubtitles(CFileItem* item)
+void CDVDFileInfo::AddExternalSubtitles(CFileItem& item,
+                                        CStreamDetails streams,
+                                        int listingFlags /* = 0 */)
+{
+  ProcessExternalSubtitles(item, streams, listingFlags);
+  item.GetVideoInfoTag()->m_streamDetails = streams;
+}
+
+void CDVDFileInfo::ProcessExternalSubtitles(const CFileItem& item,
+                                            CStreamDetails& details,
+                                            int listingFlags /* = 0 */)
 {
   std::vector<std::string> externalSubtitles;
-  const std::string videoPath = item->GetDynPath();
+  const std::string videoPath = item.GetSubtitleAnchorPath();
 
-  CUtil::ScanForExternalSubtitles(videoPath, externalSubtitles);
+  CUtil::ScanForExternalSubtitles(videoPath, externalSubtitles,
+                                  item.HasVideoInfoTag() ? item.GetVideoInfoTag() : nullptr,
+                                  listingFlags);
 
   for (const auto& externalSubtitle : externalSubtitles)
   {
@@ -671,15 +842,13 @@ void CDVDFileInfo::ProcessExternalSubtitles(CFileItem* item)
     {
       std::string subFile;
       if (CUtil::FindVobSubPair(externalSubtitles, externalSubtitle, subFile))
-        AddExternalSubtitleToDetails(videoPath, item->GetVideoInfoTag()->m_streamDetails,
-                                     externalSubtitle, subFile);
+        AddExternalSubtitleToDetails(videoPath, details, externalSubtitle, subFile);
     }
     else
     {
       if (!CUtil::IsVobSub(externalSubtitles, externalSubtitle))
       {
-        AddExternalSubtitleToDetails(videoPath, item->GetVideoInfoTag()->m_streamDetails,
-                                     externalSubtitle);
+        AddExternalSubtitleToDetails(videoPath, details, externalSubtitle);
       }
     }
   }
@@ -698,11 +867,18 @@ bool CDVDFileInfo::AddExternalSubtitleToDetails(const std::string &path, CStream
     if (!v.Open(filename, STREAM_SOURCE_NONE, vobsubfile))
       return false;
 
+    const ExternalStreamInfo idxInfo = CUtil::GetExternalStreamDetailsFromFilename(path, filename);
+
     for(CDemuxStream* stream : v.GetStreams())
     {
       CStreamDetailSubtitle *dsub = new CStreamDetailSubtitle();
-      std::string lang = stream->language;
-      dsub->m_strLanguage = g_LangCodeExpander.ConvertToISO6392B(lang);
+      dsub->m_language = stream->language;
+      // Mirror CVideoPlayer::AddSubtitleFile: a flag in the filename overrides the demuxer,
+      // so the scanner and the player agree
+      dsub->m_flags = static_cast<StreamFlags>(idxInfo.flag) != StreamFlags::FLAG_NONE
+                          ? static_cast<StreamFlags>(idxInfo.flag)
+                          : stream->flags;
+      dsub->SetSource(CStreamDetail::MEDIA);
       details.AddStream(dsub);
     }
     return true;
@@ -716,7 +892,9 @@ bool CDVDFileInfo::AddExternalSubtitleToDetails(const std::string &path, CStream
 
   CStreamDetailSubtitle *dsub = new CStreamDetailSubtitle();
   ExternalStreamInfo info = CUtil::GetExternalStreamDetailsFromFilename(path, filename);
-  dsub->m_strLanguage = g_LangCodeExpander.ConvertToISO6392B(info.language);
+  dsub->m_language = info.language;
+  dsub->m_flags = static_cast<StreamFlags>(info.flag);
+  dsub->SetSource(CStreamDetail::MEDIA);
   details.AddStream(dsub);
 
   return true;

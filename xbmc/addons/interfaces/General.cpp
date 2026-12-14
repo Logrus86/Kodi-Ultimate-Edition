@@ -9,7 +9,6 @@
 #include "General.h"
 
 #include "CompileInfo.h"
-#include "LangInfo.h"
 #include "ServiceBroker.h"
 #include "addons/AddonManager.h"
 #include "addons/AddonVersion.h"
@@ -20,15 +19,19 @@
 #include "dialogs/GUIDialogKaiToast.h"
 #include "input/keyboard/KeyboardLayout.h"
 #include "input/keyboard/KeyboardLayoutManager.h"
+#include "language/LangInfo.h"
+#include "language/Language.h"
+#include "resources/ResourcesComponent.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
 #include "utils/CharsetConverter.h"
 #include "utils/Digest.h"
-#include "utils/LangCodeExpander.h"
 #include "utils/MemUtils.h"
 #include "utils/StringUtils.h"
 #include "utils/log.h"
 
+#include <algorithm>
+#include <limits>
 #include <string.h>
 
 using namespace kodi; // addon-dev-kit namespace
@@ -37,24 +40,6 @@ using UTILITY::CDigest;
 
 namespace ADDON
 {
-
-/*! @brief Extract base language name from compound language strings.
- *  Removes region identifier suffix in parentheses.
- *  Example: "English(US)" -> "English"
- *  @param lang Language string that may contain region (2-char, e.g. US) in parentheses
- *  @return Base language name without region suffix
- */
-static std::string GetBaseLanguageName(const std::string& lang)
-{
-  size_t openParen = lang.find('(');
-  if (openParen != std::string::npos)
-  {
-    std::string baseLang = lang.substr(0, openParen);
-    StringUtils::TrimRight(baseLang);
-    return baseLang;
-  }
-  return lang;
-}
 
 void Interface_General::Init(AddonGlobalInterface* addonInterface)
 {
@@ -108,47 +93,24 @@ char* Interface_General::get_language(void* kodiBase, int format, bool region)
     return nullptr;
   }
 
-  std::string string = g_langInfo.GetEnglishLanguageName();
+  KODI::LANGUAGE::CLanguageTag::Notation langFormat{KODI::LANGUAGE::CLanguageTag::ENGLISH_NAME};
   switch (format)
   {
     case LANG_FMT_ISO_639_1:
-    {
-      std::string langCode;
-      g_LangCodeExpander.ConvertToISO6391(GetBaseLanguageName(string), langCode);
-      string = langCode;
-      if (region)
-      {
-        std::string region2Code;
-        g_LangCodeExpander.ConvertToISO6391(g_langInfo.GetRegionLocale(), region2Code);
-        if (!region2Code.empty())
-          string += "-" + region2Code;
-      }
+      langFormat = KODI::LANGUAGE::CLanguageTag::ISO_639_1;
       break;
-    }
     case LANG_FMT_ISO_639_2:
-    {
-      std::string langCode;
-      g_LangCodeExpander.ConvertToISO6392B(GetBaseLanguageName(string), langCode);
-      string = langCode;
-      if (region)
-      {
-        std::string region3Code;
-        g_LangCodeExpander.ConvertToISO6392B(g_langInfo.GetRegionLocale(), region3Code);
-        if (!region3Code.empty())
-          string += "-" + region3Code;
-      }
+      langFormat = KODI::LANGUAGE::CLanguageTag::ISO_639_2;
       break;
-    }
     case LANG_FMT_ENGLISH_NAME:
     default:
-    {
-      if (region)
-        string += "-" + g_langInfo.GetCurrentRegion();
       break;
-    }
   }
 
-  return strdup(string.c_str());
+  return strdup(KODI::LANGUAGE::DescribeLanguage(
+                    langFormat, KODI::LANGUAGE::CLanguage::GetInstance(),
+                    CServiceBroker::GetResourcesComponent().GetLangInfo(), region)
+                    .c_str());
 }
 
 bool Interface_General::queue_notification(void* kodiBase, int type, const char* header,
@@ -228,6 +190,7 @@ void Interface_General::get_md5(void* kodiBase, const char* text, char* md5)
 
 char* Interface_General::get_region(void* kodiBase, const char* id)
 {
+  const auto& langInfo{CServiceBroker::GetResourcesComponent().GetLangInfo()};
   const auto* addon = static_cast<const CAddonDll*>(kodiBase);
   if (!addon || !id)
   {
@@ -239,7 +202,7 @@ char* Interface_General::get_region(void* kodiBase, const char* id)
   std::string result;
   if (StringUtils::CompareNoCase(id, "datelong") == 0)
   {
-    result = g_langInfo.GetDateFormat(true);
+    result = langInfo.GetDateFormat(true);
     StringUtils::Replace(result, "DDDD", "%A");
     StringUtils::Replace(result, "MMMM", "%B");
     StringUtils::Replace(result, "D", "%d");
@@ -247,7 +210,7 @@ char* Interface_General::get_region(void* kodiBase, const char* id)
   }
   else if (StringUtils::CompareNoCase(id, "dateshort") == 0)
   {
-    result = g_langInfo.GetDateFormat(false);
+    result = langInfo.GetDateFormat(false);
     StringUtils::Replace(result, "MM", "%m");
     StringUtils::Replace(result, "DD", "%d");
 #ifdef TARGET_WINDOWS
@@ -260,12 +223,12 @@ char* Interface_General::get_region(void* kodiBase, const char* id)
     StringUtils::Replace(result, "YYYY", "%Y");
   }
   else if (StringUtils::CompareNoCase(id, "tempunit") == 0)
-    result = g_langInfo.GetTemperatureUnitString();
+    result = langInfo.GetTemperatureUnitString();
   else if (StringUtils::CompareNoCase(id, "speedunit") == 0)
-    result = g_langInfo.GetSpeedUnitString();
+    result = langInfo.GetSpeedUnitString();
   else if (StringUtils::CompareNoCase(id, "time") == 0)
   {
-    result = g_langInfo.GetTimeFormat();
+    result = langInfo.GetTimeFormat();
     StringUtils::Replace(result, "H", "%H");
     StringUtils::Replace(result, "h", "%I");
     StringUtils::Replace(result, "mm", "%M");
@@ -273,8 +236,9 @@ char* Interface_General::get_region(void* kodiBase, const char* id)
     StringUtils::Replace(result, "xx", "%p");
   }
   else if (StringUtils::CompareNoCase(id, "meridiem") == 0)
-    result = StringUtils::Format("{}/{}", g_langInfo.GetMeridiemSymbol(MeridiemSymbol::AM),
-                                 g_langInfo.GetMeridiemSymbol(MeridiemSymbol::PM));
+    result =
+        StringUtils::Format("{}/{}", langInfo.GetMeridiemSymbol(KODI::LANGUAGE::MeridiemSymbol::AM),
+                            langInfo.GetMeridiemSymbol(KODI::LANGUAGE::MeridiemSymbol::PM));
   else
   {
     CLog::LogF(LOGERROR, "Add-on '{}' requests invalid id '{}'", addon->Name(), id);
@@ -294,15 +258,18 @@ void Interface_General::get_free_mem(void* kodiBase, long* free, long* total, bo
     return;
   }
 
-  KODI::MEMORY::MemoryStatus stat;
+  KODI::MEMORY::MemoryStatus stat{};
   KODI::MEMORY::GetMemoryStatus(&stat);
-  *free = static_cast<long>(stat.availPhys);
-  *total = static_cast<long>(stat.totalPhys);
+  if (stat.totalPhys == 0)
+    return;
+
   if (!as_bytes)
   {
-    *free = *free / ( 1024 * 1024 );
-    *total = *total / ( 1024 * 1024 );
+    stat.availPhys /= 1024 * 1024;
+    stat.totalPhys /= 1024 * 1024;
   }
+  *free = static_cast<long>(std::min<uint64_t>(stat.availPhys, std::numeric_limits<long>::max()));
+  *total = static_cast<long>(std::min<uint64_t>(stat.totalPhys, std::numeric_limits<long>::max()));
 }
 
 int Interface_General::get_global_idle_time(void* kodiBase)

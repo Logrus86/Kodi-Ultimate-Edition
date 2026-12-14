@@ -9,8 +9,8 @@
 #pragma once
 
 #include "addons/IAddon.h"
+#include "addons/addoninfo/AddonInfo.h"
 #include "utils/Artwork.h"
-#include "utils/Locale.h"
 
 #include <map>
 #include <memory>
@@ -73,7 +73,8 @@ private:
   static bool ParseXMLExtension(CAddonExtensions& addonExt, const tinyxml2::XMLElement* element);
   static bool GetTextList(const tinyxml2::XMLElement* element,
                           const std::string& tag,
-                          CLocale::LocalizedStringsMap& translatedValues);
+                          LocalizedStringsMap& translatedValues,
+                          const std::string& addonId);
   static const char* GetPlatformLibraryName(const tinyxml2::XMLElement* element);
   static bool PlatformSupportsAddon(const AddonInfoPtr& addon);
 };
@@ -85,15 +86,10 @@ public:
 
   void SetId(std::string id);
   void SetName(std::string name);
-  void SetLicense(std::string license);
   void SetSummary(std::string summary);
   void SetDescription(std::string description);
   void SetDisclaimer(std::string disclaimer);
   void SetAuthor(std::string author);
-  void SetSource(std::string source);
-  void SetWebsite(std::string website);
-  void SetForum(std::string forum);
-  void SetEMail(std::string email);
   void SetIcon(std::string icon);
   void SetArt(const std::string& type, std::string value);
   void SetArt(KODI::ART::Artwork art);
