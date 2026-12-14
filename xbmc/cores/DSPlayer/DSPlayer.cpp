@@ -370,7 +370,7 @@ void CDSPlayer::LogTheSubtitleList()
     // Both, because a disc's own tracks carry only a language -- the GUI builds "English
     // (1/2)" out of that itself -- while a file carries a name and nothing else would say
     // which of several it is.
-    list += StringUtils::Format("{}:{}{}{}", i, info.language.empty() ? "??" : info.language,
+    list += StringUtils::Format("{}:{}{}{}", i, info.language.IsValid() ? info.language.ToString() : "??",
                                 info.name.empty() ? "" : " " + info.name,
                                 (count - i) <= files ? " <file>" : "");
   }
@@ -759,8 +759,13 @@ void CDSPlayer::GetAudioStreamInfo(int index, AudioStreamInfo& info) const
   info.codecName = (CStreamsManager::Get()) ? CStreamsManager::Get()->GetAudioCodecName(index) : "";
   if (CStreamsManager::Get()) CStreamsManager::Get()->GetAudioStreamName(index, strStreamName);
   // language must hold an ISO 639 code, not the displayname. The GUI resolves it through
-  // g_LangCodeExpander and falls back to "Unknown" whenever the lookup fails
-  if (CStreamsManager::Get()) CStreamsManager::Get()->GetAudioStreamLanguage(index, info.language);
+  // CLanguageTag and falls back to "Unknown" whenever the lookup fails
+  if (CStreamsManager::Get())
+  {
+    std::string language;
+    CStreamsManager::Get()->GetAudioStreamLanguage(index, language);
+    info.language = KODI::LANGUAGE::CLanguageTag::Parse(language);
+  }
   info.channels = (CStreamsManager::Get()) ? CStreamsManager::Get()->GetChannels(index) : 0;
   info.samplerate = (CStreamsManager::Get()) ? CStreamsManager::Get()->GetSampleRate(index) : 0;
   codecname = (CStreamsManager::Get()) ? CStreamsManager::Get()->GetAudioCodecDisplayName(index) : "";
@@ -2243,9 +2248,9 @@ void CDSPlayer::FlushRenderer()
   m_renderManager.Flush();
 }
 
-void CDSPlayer::SetRenderViewMode(int mode, float zoom, float par, float shift, bool stretch)
+void CDSPlayer::SetRenderViewMode(int mode, float par, float shift, bool stretch)
 {
-  m_processInfo->GetVideoSettingsLocked().SetViewMode(mode, zoom, par, shift, stretch);
+  m_processInfo->GetVideoSettingsLocked().SetViewMode(mode, par, shift, stretch);
   m_renderManager.SetVideoSettings(m_processInfo->GetVideoSettings());
   m_renderManager.SetViewMode(mode);
   if (UsingDS(DIRECTSHOW_RENDERER_MADVR))

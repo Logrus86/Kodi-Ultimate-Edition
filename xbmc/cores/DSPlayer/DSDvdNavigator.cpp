@@ -483,7 +483,7 @@ void CDSDvdNavigator::CollectSubpicture(const uint8_t* block, size_t length)
     {
       const SubtitleStreamInfo info = input->GetSubtitleStreamInfo(i);
       streams += StringUtils::Format("{}{}:{}", streams.empty() ? "" : " | ", i,
-                                     info.language.empty() ? "??" : info.language);
+                                     info.language.IsValid() ? info.language.ToString() : "??");
     }
     CLog::Log(LOGINFO,
               "{} - title {} chain {}: the disc declares {} subtitle stream(s) [{}], active {}, "

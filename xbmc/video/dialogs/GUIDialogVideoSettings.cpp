@@ -41,6 +41,7 @@
 #include "Application/Application.h"
 #include "DSPlayerDatabase.h"
 #include "cores/DSPlayer/Dialogs/GUIDialogMadvrSettings.h"
+#include "settings/MediaSettings.h"
 #endif
 #include "windowing/WinSystem.h"
 

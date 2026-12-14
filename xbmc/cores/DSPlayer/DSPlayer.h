@@ -167,7 +167,7 @@ public:
   virtual void FrameMove() override;
   virtual void Render(bool clear, uint32_t alpha = 255, bool gui = true) override;
   virtual void FlushRenderer() override;
-  virtual void SetRenderViewMode(int mode, float zoom, float par, float shift, bool stretch) override;
+  virtual void SetRenderViewMode(int mode, float par, float shift, bool stretch) override;
   virtual float GetRenderAspectRatio() const override;
   virtual void TriggerUpdateResolution() override;
   virtual bool IsRenderingVideo() const override;
