@@ -538,6 +538,11 @@ bool CDSPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options)
     fileItem.SetProperty("original_listitem_ur", file.GetPath());
   }
 
+  // A library entry can itself name one of a disc's playlists
+  // (bluray://<disc>/BDMV/PLAYLIST/00000.mpls); open the disc it belongs to instead.
+  if (URIUtils::IsBlurayPath(fileItem.GetPath()))
+    fileItem.SetPath(URIUtils::GetDiscFile(fileItem.GetPath()));
+
   //this fix path with plugin:// in it because they are not always internet stream
   //
   // ...except for a Blu-ray. Kodi now resolves a disc to its main playlist before a player
