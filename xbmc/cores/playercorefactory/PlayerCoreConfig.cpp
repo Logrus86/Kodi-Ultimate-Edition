@@ -25,8 +25,7 @@
 #include "utils/StringUtils.h"
 #include "utils/XBMCTinyXML2.h"
 #include "utils/log.h"
-#include "ServiceBroker.h"
-#include "settings/SettingsComponent.h"
+
 #include <utility>
 
 CPlayerCoreConfig::CPlayerCoreConfig(std::string name,
@@ -55,14 +54,8 @@ CPlayerCoreConfig::~CPlayerCoreConfig() = default;
 std::shared_ptr<IPlayer> CPlayerCoreConfig::CreatePlayer(IPlayerCallback& callback) const
 {
   std::shared_ptr<IPlayer> player;
-  //temporary before fixing playercorefactory
-#if HAS_DS_PLAYER
-  if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_DSPLAYER_DEFAULTVIDEOPLAYER))
-  { 
-    player = std::make_shared<CDSPlayer>(callback);
-  }
-#endif
-  else if (m_type.compare("video") == 0)
+
+  if (m_type.compare("video") == 0)
   {
 #ifdef TARGET_WEBOS
     player = std::make_shared<CVideoPlayerWebOS>(callback);
@@ -72,6 +65,12 @@ std::shared_ptr<IPlayer> CPlayerCoreConfig::CreatePlayer(IPlayerCallback& callba
     player = std::make_shared<CVideoPlayer>(callback);
 #endif
   }
+#if HAS_DS_PLAYER
+  else if (m_type.compare("dsplayer") == 0)
+  {
+    player = std::make_shared<CDSPlayer>(callback);
+  }
+#endif
   else if (m_type.compare("music") == 0)
   {
     player = std::make_shared<PAPlayer>(callback);

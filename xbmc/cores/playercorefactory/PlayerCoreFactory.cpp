@@ -207,7 +207,14 @@ int CPlayerCoreFactory::GetPlayerIndex(const std::string& strCoreName) const
     if (StringUtils::EqualsNoCase(strCoreName, "audiodefaultplayer"))
       strRealCoreName = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_audioDefaultPlayer;
     else if (StringUtils::EqualsNoCase(strCoreName, "videodefaultplayer"))
+    {
       strRealCoreName = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoDefaultPlayer;
+#if HAS_DS_PLAYER
+      if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+              CSettings::SETTING_DSPLAYER_DEFAULTVIDEOPLAYER))
+        strRealCoreName = "DSPlayer";
+#endif
+    }
     else
       strRealCoreName = strCoreName;
 
@@ -373,15 +380,14 @@ bool CPlayerCoreFactory::LoadConfiguration(const std::string &file, bool clear)
     auto VideoPlayer = std::make_unique<CPlayerCoreConfig>("VideoPlayer", "video", nullptr);
     VideoPlayer->m_bPlaysAudio = true;
     VideoPlayer->m_bPlaysVideo = true;
-    if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_DSPLAYER_DEFAULTVIDEOPLAYER))
-      VideoPlayer->m_name = "DSPlayer";
-
     m_vecPlayerConfigs.emplace_back(std::move(VideoPlayer));
-    
-    auto DSPLayer = std::make_unique<CPlayerCoreConfig>("DSPlayer", "video", nullptr);
+
+#if HAS_DS_PLAYER
+    auto DSPLayer = std::make_unique<CPlayerCoreConfig>("DSPlayer", "dsplayer", nullptr);
     DSPLayer->m_bPlaysAudio = true;
     DSPLayer->m_bPlaysVideo = true;
     m_vecPlayerConfigs.emplace_back(std::move(DSPLayer));
+#endif
 
     auto paplayer = std::make_unique<CPlayerCoreConfig>("PAPlayer", "music", nullptr);
     paplayer->m_bPlaysAudio = true;
