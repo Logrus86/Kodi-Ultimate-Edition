@@ -1683,11 +1683,6 @@
         </setting>
       </group>
       <group id="5">
-        <setting id="dsplayer.showbdtitlechoice" type="boolean" label="55030" help="90008">
-          <level>0</level>
-          <default>true</default>
-          <control type="toggle" />
-        </setting>
         <setting id="dsplayer.showbdtitlechoice" type="boolean" label="55032" help="90009">
           <level>0</level>
           <default>true</default>
