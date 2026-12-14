@@ -28,7 +28,6 @@
 #include "filesystem/File.h"
 #include "resources/LocalizeStrings.h"
 #include "profiles/ProfileManager.h"
-#include "utils/LangCodeExpander.h"
 #include "utils/log.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
