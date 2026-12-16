@@ -679,6 +679,36 @@ void CDSPlayer::HandBackDisplay()
   gfx.SetVideoResolution(target, false);
 }
 
+void CDSPlayer::CloseGraphOnItsThread()
+{
+  CDSMsg* msg = new CDSMsg(CDSMsg::PLAYER_CLOSE_GRAPH);
+  msg->Acquire();
+  if (!PostThreadMessage(m_threadID, WM_GRAPHMESSAGE, msg->GetMessageType(),
+                         reinterpret_cast<LPARAM>(msg)))
+  {
+    msg->Release();
+    msg->Release();
+    g_dsGraph->CloseFile();
+    return;
+  }
+
+  // madVR going away sends to the application's window, and anything taking the graphics
+  // lock on that thread would wait for this one: answer what is sent, and let go of the lock
+  CSingleExit graphicsLock(CServiceBroker::GetWinSystem()->GetGfxContext());
+  bool closed;
+  while (!(closed = msg->Wait(0ms)) && IsRunning())
+  {
+    MsgWaitForMultipleObjects(0, nullptr, FALSE, 10, QS_SENDMESSAGE);
+    MSG sent;
+    PeekMessageW(&sent, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+  }
+  msg->Release();
+
+  // The thread ended without getting to the message
+  if (!closed)
+    g_dsGraph->CloseFile();
+}
+
 void CDSPlayer::RestoreWindowsHdr()
 {
   if (!m_restoreWindowsHdr)
@@ -790,15 +820,12 @@ bool CDSPlayer::CloseFile(bool reopen)
                                (!next || (CDSFramePacking::Active() && !framePackedNext));
 
   // Taking the graph apart destroys the video renderer, and madVR only finishes going away
-  // on the thread that built the graph; asked from anywhere else it never comes back. That
-  // only matters when a navigated disc rebuilds its graph, which is driven from the graph
-  // management thread — an ordinary stop comes from the application thread, where closing
-  // in place has always worked, and where waiting on another thread would be the deadlock
-  // madVR is famous for here.
+  // on the thread that built the graph and owns its windows. Released anywhere else it
+  // leaves them behind, and the next message one of them gets reaches freed memory.
   CLog::Log(LOGDEBUG, "{} - closing the graph", __FUNCTION__);
   CDSFramePacking::ReleaseDecoder();
-  if (m_keepDiscOpen && m_threadID && ::GetCurrentThreadId() != m_threadID)
-    PostMessage(new CDSMsg(CDSMsg::PLAYER_CLOSE_GRAPH), true);
+  if (m_threadID && ::GetCurrentThreadId() != m_threadID)
+    CloseGraphOnItsThread();
   else
     g_dsGraph->CloseFile();
   CLog::Log(LOGDEBUG, "{} - graph closed", __FUNCTION__);
