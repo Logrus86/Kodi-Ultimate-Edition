@@ -133,6 +133,20 @@ public:
    */
   static bool PlayingPlaylistDirectly() { return m_playingPlaylist; }
 
+  /*!
+   * \brief The language of each subtitle stream of the title or playlist being read
+   *
+   * Read this way, the disc reaches the splitter as a bare transport stream, which carries no
+   * languages. The clip the stream starts with lists the same streams with their languages, in
+   * the order of its programme, which is the order the splitter finds them in. Empty while the
+   * disc's navigation output plays.
+   */
+  static std::vector<std::string> SubtitleLanguages();
+
+  //! \brief The language of each audio stream, likewise. A TrueHD stream counts once, though
+  //! LAV lists its AC-3 core as a stream of its own.
+  static std::vector<std::string> AudioLanguages();
+
   // CAsyncStream
   HRESULT SetPointer(LONGLONG llPos) override;
   HRESULT Read(PBYTE pbBuffer, DWORD dwBytesToRead, BOOL bAlign, LPDWORD pdwBytesRead) override;

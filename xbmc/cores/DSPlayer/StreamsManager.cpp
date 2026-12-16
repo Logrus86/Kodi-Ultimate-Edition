@@ -56,6 +56,7 @@
 #include "utils/ColorUtils.h"
 #include "utils/FontUtils.h"
 #include "GraphFilters.h"
+#include "Filters/DSBluraySource.h"
 #include "application/Application.h"
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPlayer.h"
@@ -474,6 +475,38 @@ void CStreamsManager::SetEdition(int iEdition)
   }
 }
 
+namespace
+{
+// The splitter lists the disc's subtitle streams in the order of its programme, then any
+// streams of its own such as "No subtitles"
+template<typename Stream>
+void NameDiscSubtitles(const std::vector<Stream*>& streams,
+                       const std::vector<std::string>& languages)
+{
+  std::vector<Stream*> pgs;
+  for (Stream* stream : streams)
+  {
+    if (stream->subtype == MEDIASUBTYPE_HDMVSUB)
+      pgs.push_back(stream);
+  }
+
+  if (pgs.size() < languages.size())
+  {
+    CLog::Log(LOGWARNING,
+              "{} - the splitter found {} subtitle streams where the disc has {}, leaving them "
+              "without a language",
+              __FUNCTION__, pgs.size(), languages.size());
+    return;
+  }
+
+  for (size_t i = 0; i < languages.size(); ++i)
+  {
+    if (!languages[i].empty())
+      pgs[i]->isolang = languages[i];
+  }
+}
+} // namespace
+
 void CStreamsManager::LoadIAMStreamSelectStreamsInternal()
 {
   DWORD nStreams = 0, flags = 0, group = 0;
@@ -569,6 +602,35 @@ void CStreamsManager::LoadIAMStreamSelectStreamsInternal()
     }
 
     DeleteMediaType(mediaType);
+  }
+
+  const std::vector<std::string> discAudioLanguages = CDSBlurayStream::AudioLanguages();
+  if (!discAudioLanguages.empty())
+  {
+    if (discAudioLanguages.size() == m_audioStreams.size())
+    {
+      for (size_t i = 0; i < m_audioStreams.size(); ++i)
+      {
+        if (!discAudioLanguages[i].empty())
+          m_audioStreams[i]->lcid = ISO6392ToLcid(discAudioLanguages[i].c_str());
+      }
+    }
+    else
+    {
+      CLog::Log(LOGWARNING,
+                "{} - the splitter found {} audio streams where the disc has {}, leaving them "
+                "without a language",
+                __FUNCTION__, m_audioStreams.size(), discAudioLanguages.size());
+    }
+  }
+
+  const std::vector<std::string> discSubtitleLanguages = CDSBlurayStream::SubtitleLanguages();
+  if (!discSubtitleLanguages.empty())
+  {
+    if (m_bHasSubsFilter)
+      NameDiscSubtitles(m_subfilterStreams, discSubtitleLanguages);
+    else
+      NameDiscSubtitles(SubtitleManager->GetSubtitles(), discSubtitleLanguages);
   }
 }
 
