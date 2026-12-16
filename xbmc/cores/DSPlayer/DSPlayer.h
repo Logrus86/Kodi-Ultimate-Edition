@@ -262,6 +262,7 @@ public:
 
   void UpdateProcessInfo(int index = CURRENT_STREAM);
   void SetAudioCodeDelayInfo(int index = CURRENT_STREAM);
+  void RestoreWindowsHdr();
 
   //madVR Window
   static LRESULT CALLBACK WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
@@ -271,6 +272,8 @@ public:
   std::wstring m_className;
   HINSTANCE m_hInstance;
   bool m_isMadvr;
+  // Windows HDR was turned off for madVR and is turned back on when playback ends
+  bool m_restoreWindowsHdr{false};
 
   CProcessInfo* m_processInfo{ nullptr };
   // What was last handed to the data cache, so a rate that has not moved costs nothing

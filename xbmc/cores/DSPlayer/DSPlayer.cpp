@@ -48,6 +48,7 @@
 #include "guilib/GUIWindowManager.h"
 #include "dialogs/GUIDialogBusy.h"
 #include "windowing/windows/WinSystemWin32DX.h"
+#include "rendering/dx/RenderContext.h"
 #include "dialogs/GUIDialogOK.h"
 #include "PixelShaderList.h"
 #include "resources/LocalizeStrings.h"
@@ -174,6 +175,8 @@ CDSPlayer::~CDSPlayer()
 
   if (PlayerState != DSPLAYER_CLOSED)
     CloseFile();
+  // the last close may have kept HDR off for an open that never came
+  RestoreWindowsHdr();
 
   UnloadExternalObjects();
   CLog::Log(LOGDEBUG, "{} External objects unloaded", __FUNCTION__);
@@ -396,7 +399,7 @@ bool CDSPlayer::OpenFileInternal(const CFileItem& file)
   {
     CLog::Log(LOGINFO, "{} - DSPlayer: Opening: {}", __FUNCTION__, CURL::GetRedacted(file.GetPath()).c_str());
     if (PlayerState != DSPLAYER_CLOSED)
-      CloseFile();
+      CloseFile(true);
 
     if(!WaitForFileClose())
       return false;
@@ -404,6 +407,17 @@ bool CDSPlayer::OpenFileInternal(const CFileItem& file)
     // Any closes on the way here were making room for this open; from now on a close is a
     // real stop again and finishes with the disc
     m_keepDiscOpen = false;
+
+    // madVR presents in a window of its own, and with Windows in HDR mode the system remaps
+    // its SDR picture, and the GUI drawn over it, into HDR, which washes both out. Whether
+    // to output HDR is up to madVR, so it gets an SDR desktop until playback ends.
+    if (m_isMadvr && DX::Windowing()->IsHDRDisplaySettingEnabled() &&
+        DX::Windowing()->GetOSHDRStatus() == HDR_STATUS::HDR_ON)
+    {
+      CLog::Log(LOGINFO, "{} - turning Windows HDR off for madVR", __FUNCTION__);
+      if (DX::Windowing()->ToggleHDR() == HDR_STATUS::HDR_OFF)
+        m_restoreWindowsHdr = true;
+    }
 
     PlayerState = DSPLAYER_LOADING;
     m_currentFileItem = file;
@@ -578,6 +592,19 @@ bool CDSPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options)
   return OpenFileInternal(fileItem);
 }
 
+void CDSPlayer::RestoreWindowsHdr()
+{
+  if (!m_restoreWindowsHdr)
+    return;
+
+  m_restoreWindowsHdr = false;
+  if (DX::Windowing()->GetOSHDRStatus() == HDR_STATUS::HDR_OFF)
+  {
+    CLog::Log(LOGINFO, "{} - turning Windows HDR back on", __FUNCTION__);
+    DX::Windowing()->ToggleHDR();
+  }
+}
+
 bool CDSPlayer::CloseFile(bool reopen)
 {
   // TEMPORARY: which thread runs this close, and whether it is one of the closes that keeps
@@ -698,6 +725,9 @@ bool CDSPlayer::CloseFile(bool reopen)
 
   CLog::Log(LOGDEBUG, "{} - releasing the renderer", __FUNCTION__);
   m_renderManager.UnInit();
+
+  if (!reopen && !m_keepDiscOpen)
+    RestoreWindowsHdr();
 
   CLog::Log(LOGDEBUG, "{} File closed (state {})", __FUNCTION__, static_cast<int>(PlayerState));
   return true;
