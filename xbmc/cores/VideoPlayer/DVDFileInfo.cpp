@@ -16,6 +16,8 @@
 #include "VideoDecodeSession.h"
 #include "VideoHdrBitstream.h"
 #include "filesystem/StackDirectory.h"
+#include "guilib/GUIComponent.h"
+#include "guilib/StereoscopicsManager.h"
 #include "guilib/Texture.h"
 #include "network/NetworkFileItemClassify.h"
 #include "playlists/PlayListFileItemClassify.h"
@@ -702,6 +704,12 @@ bool CDVDFileInfo::DemuxerToStreamDetails(const std::shared_ptr<CDVDInputStream>
   details.Reset();
 
   const CURL pathToUrl(path);
+
+  // A file without stereo metadata is known by its name, as the player knows it
+  std::string stereoModeByName;
+  if (CGUIComponent* gui{CServiceBroker::GetGUI()})
+    stereoModeByName = gui->GetStereoscopicsManager().DetectStereoModeByString(path);
+
   // How long the parts of a stack after the first last, which every video stream lasts too
   std::optional<int> otherPartsDuration;
   for (CDemuxStream* stream : pDemux->GetStreams())
@@ -717,7 +725,7 @@ bool CDVDFileInfo::DemuxerToStreamDetails(const std::shared_ptr<CDVDInputStream>
         p->m_fAspect = (float)p->m_iWidth / p->m_iHeight;
       p->m_strCodec = pDemux->GetStreamCodecName(stream->demuxerId, stream->uniqueId);
       p->m_iDuration = pDemux->GetStreamLength();
-      p->m_strStereoMode = vstream->stereo_mode;
+      p->m_strStereoMode = vstream->stereo_mode.empty() ? stereoModeByName : vstream->stereo_mode;
       p->m_language = vstream->language;
       // look for DV EL type and/or hdr10+
       if (SetStreamHdrDetails(*vstream, *p))
