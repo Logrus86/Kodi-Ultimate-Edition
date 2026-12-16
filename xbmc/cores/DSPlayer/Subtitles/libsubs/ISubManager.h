@@ -68,6 +68,7 @@ DEFINE_GUID(RENDERED_TEXT_SUBTITLE, 0x537DCACA, 0x2812, 0x4a4f, 0xB2, 0xC6, 0x1A
 DEFINE_GUID(VOBFILE_SUBTITLE, 0x998D4C9A, 0x460F, 0x4de6, 0xBD, 0xCD, 0x35, 0xAB, 0x24, 0xF9, 0x4A, 0xDF);
 
 interface ISubStream;
+interface ISubPicProvider;
 struct SSubStyle;
 namespace Com {
   class SmartRect;
@@ -96,6 +97,7 @@ public:
   virtual HRESULT InsertPassThruFilter(IGraphBuilder* pGB) = 0;
   virtual HRESULT LoadExternalSubtitle(const wchar_t* subPath, ISubStream** pSubPic) = 0;
   virtual HRESULT SetSubPicProviderToInternal() = 0;
+  virtual HRESULT GetSubPicProvider(ISubPicProvider** ppProvider) = 0;
   virtual HRESULT AlphaBlt(Com::SmartRect& pSrc, Com::SmartRect& pDest, Com::SmartRect& renderRect) = 0;
   virtual void Free() = 0;
   virtual HRESULT GetStreamTitle(ISubStream* pSubStream, wchar_t **subTitle) = 0;

@@ -121,6 +121,9 @@ public:
 
   static void __stdcall ExclusiveCallback(LPVOID context, int event);
 
+  //! The subtitles madVR is to draw through this presenter, none when nullptr
+  static void ShowSubtitles(ISubPicProvider* provider);
+
   DECLARE_IUNKNOWN
   STDMETHODIMP NonDelegatingQueryInterface(REFIID riid, void** ppv);
 

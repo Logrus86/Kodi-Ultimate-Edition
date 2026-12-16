@@ -49,6 +49,19 @@ extern bool g_bExternalSubtitleTime;
 // CmadVRAllocatorPresenter
 //
 
+namespace
+{
+CCriticalSection g_presenterLock;
+CmadVRAllocatorPresenter* g_presenter = nullptr;
+} // namespace
+
+void CmadVRAllocatorPresenter::ShowSubtitles(ISubPicProvider* provider)
+{
+  std::unique_lock<CCriticalSection> lock(g_presenterLock);
+  if (g_presenter)
+    g_presenter->SetSubPicProvider(provider);
+}
+
 CmadVRAllocatorPresenter::CmadVRAllocatorPresenter(HWND hWnd, HRESULT& hr, std::string& _Error)
   : ISubPicAllocatorPresenterImpl(hWnd, hr)
   , m_ScreenSize(0, 0)
@@ -65,6 +78,11 @@ CmadVRAllocatorPresenter::CmadVRAllocatorPresenter(HWND hWnd, HRESULT& hr, std::
   m_kodiGuiDirtyAlgo = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiAlgorithmDirtyRegions;
   m_activeVideoRect.SetRect(0, 0, 0, 0);
   m_frameCount = 0;
+
+  {
+    std::unique_lock<CCriticalSection> lock(g_presenterLock);
+    g_presenter = this;
+  }
   
   if (FAILED(hr)) {
     _Error += "{} ISubPicAllocatorPresenterImpl failed\n";
@@ -76,6 +94,12 @@ CmadVRAllocatorPresenter::CmadVRAllocatorPresenter(HWND hWnd, HRESULT& hr, std::
 
 CmadVRAllocatorPresenter::~CmadVRAllocatorPresenter()
 {
+  {
+    std::unique_lock<CCriticalSection> lock(g_presenterLock);
+    if (g_presenter == this)
+      g_presenter = nullptr;
+  }
+
   if (m_pSRCB) {
     // nasty, but we have to let it know about our death somehow
     ((CSubRenderCallback*)(ISubRenderCallback2*)m_pSRCB)->SetDXRAP(nullptr);

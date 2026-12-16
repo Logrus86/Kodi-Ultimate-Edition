@@ -57,6 +57,7 @@
 #include "utils/FontUtils.h"
 #include "GraphFilters.h"
 #include "Filters/DSBluraySource.h"
+#include "Filters/madVRAllocatorPresenter.h"
 #include "application/Application.h"
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPlayer.h"
@@ -2573,14 +2574,8 @@ void CSubtitleManager::Initialize()
   CLog::Log(LOGINFO, "{} enabled libsubs.dl", __FUNCTION__);
   // Log manager for the DLL
   m_Log.reset(new ILogImpl());
-  bool rescreate;
-  if (StringUtils::ToLower(CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(CSettings::SETTING_DSPLAYER_VIDEORENDERER)) == "madvr")
-  {
-    CLog::Log(LOGERROR, "for madvr use xyfilter");
-    //rescreate = CreateD3D9SubtitleManager(CGraphFilters::Get()->GetD3DDevice(), s, m_Log.get(), g_dsSettings.pRendererSettings->subtitlesSettings, &pManager);
-  }
-  else
-    rescreate = CreateD3D11SubtitleManager(DX::DeviceResources().Get()->GetD3DDevice(), s, m_Log.get(), g_dsSettings.pRendererSettings->subtitlesSettings, &pManager);
+  // With madVR the manager only reads the subtitles, and madVR draws them: see ShowThroughMadvr
+  bool rescreate = CreateD3D11SubtitleManager(DX::DeviceResources().Get()->GetD3DDevice(), s, m_Log.get(), g_dsSettings.pRendererSettings->subtitlesSettings, &pManager);
 
     
 
@@ -2711,6 +2706,7 @@ void CSubtitleManager::Unload()
 {
   if (m_pManager)
   {
+    CmadVRAllocatorPresenter::ShowSubtitles(nullptr);
     m_pManager->SetSubPicProvider(NULL);
     m_pManager->Free();
   }
@@ -2908,6 +2904,7 @@ void CSubtitleManager::SetSubtitle(int iStream)
     m_pManager->SetSubPicProviderToInternal();
 
   done:
+    ShowThroughMadvr();
     if (stopped)
       g_dsGraph->Play();
 
@@ -2932,6 +2929,17 @@ void CSubtitleManager::SetSubtitleVisible(bool bVisible)
   m_bSubtitlesVisible = bVisible;
   if (m_pManager)
     m_pManager->SetEnable(bVisible);
+  ShowThroughMadvr();
+}
+
+void CSubtitleManager::ShowThroughMadvr()
+{
+  // madVR asks its presenter for the subtitles of every frame it draws, and the presenter draws
+  // what this manager shows. Nothing reaches it without a madVR presenter.
+  Com::SComPtr<ISubPicProvider> provider;
+  if (m_pManager && m_bSubtitlesVisible)
+    m_pManager->GetSubPicProvider(&provider);
+  CmadVRAllocatorPresenter::ShowSubtitles(provider);
 }
 
 int CSubtitleManager::AddSubtitle(const std::string& subFilePath)
