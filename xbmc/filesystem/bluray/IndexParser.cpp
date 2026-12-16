@@ -41,6 +41,10 @@ constexpr unsigned int BDJ_NAME_LENGTH = 5;
 // index.bdmv is a small table of contents - anything larger is not one
 constexpr int64_t MAX_FILE_SIZE = 64 * 1024;
 
+// AppInfoBDMV follows the start addresses and 24 reserved bytes: its length, then a byte of flags
+constexpr unsigned int APP_INFO_FLAGS_OFFSET = 44;
+constexpr uint8_t SS_CONTENT_EXIST_FLAG = 0x20;
+
 /*!
  \brief Parse one 12 byte index entry.
  \param isTitle title entries carry an access type in the flags where the first playback and top
@@ -89,6 +93,9 @@ bool ParseIndex(const std::span<const std::byte> buffer, IndexInformation& index
   }
 
   indexInformation.version = GetString(buffer, INDX_HEADER.size(), 4);
+  if (buffer.size() > APP_INFO_FLAGS_OFFSET)
+    indexInformation.stereoscopic =
+        (GetByte(buffer, APP_INFO_FLAGS_OFFSET) & SS_CONTENT_EXIST_FLAG) != 0;
 
   // The first playback and top menu entries are followed by the title count and the titles
   unsigned int offset{GetDWord(buffer, INDEXES_START_OFFSET)};
@@ -168,5 +175,15 @@ bool CIndexParser::ReadIndex(const CURL& url, IndexInformation& indexInformation
     CLog::LogF(LOGERROR, "index.bdmv parsing failed - error {}", e.what());
     return false;
   }
+}
+
+std::string CIndexParser::GetStereoMode(const CURL& url)
+{
+  IndexInformation indexInformation;
+  if (!ReadIndex(url, indexInformation) || !indexInformation.stereoscopic)
+    return {};
+
+  // As CStreamParser gives a playlist whose MVC view it finds
+  return "left_right";
 }
 } // namespace XFILE

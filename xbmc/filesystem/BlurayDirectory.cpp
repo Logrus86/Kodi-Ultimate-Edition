@@ -14,6 +14,7 @@
 #include "ServiceBroker.h"
 #include "Util.h"
 #include "bluray/BlurayPlaylistHints.h"
+#include "bluray/IndexParser.h"
 #include "bluray/M2TSParser.h"
 #include "bluray/MPLSParser.h"
 #include "bluray/MovieObjectParser.h"
@@ -265,6 +266,9 @@ bool SetStreamDetails(const CURL& url,
   if (!GetPlaylistInfoFromDisc(url, realPath, title.playlist, StreamDetails::INCLUDE, title,
                                clipCache))
     return false;
+
+  if (!title.videoStreams.empty() && title.videoStreams[0].stereoMode.empty())
+    title.videoStreams[0].stereoMode = CIndexParser::GetStereoMode(url);
 
   CStreamParser::SetStreamDetails(title, item.GetVideoInfoTag()->m_streamDetails);
   return true;

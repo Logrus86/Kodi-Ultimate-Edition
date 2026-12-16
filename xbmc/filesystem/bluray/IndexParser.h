@@ -57,6 +57,7 @@ struct IndexInformation
   IndexObjectInformation firstPlayback;
   IndexObjectInformation topMenu;
   std::vector<IndexObjectInformation> titles; // titles[0] is title 1
+  bool stereoscopic{false}; // the disc holds 3D content (SS_content_exist_flag)
 
   /*! \brief Whether any object on the disc is HDMV, ie. whether MovieObject.bdmv is used at all. */
   bool HasHdmvObjects() const;
@@ -67,5 +68,13 @@ class CIndexParser
 public:
   /*! \brief Parse the disc's BDMV/index.bdmv into indexInformation. */
   static bool ReadIndex(const CURL& url, IndexInformation& indexInformation);
+
+  /*!
+   \brief The stereo mode the library gives the video of a Blu-ray 3D disc, empty for any other.
+   The index declares the 3D, which a playlist without the MVC view, such as the 2D one of a 3D
+   disc, does not show.
+   \param url a bluray:// url of the disc
+   */
+  static std::string GetStereoMode(const CURL& url);
 };
 } // namespace XFILE
