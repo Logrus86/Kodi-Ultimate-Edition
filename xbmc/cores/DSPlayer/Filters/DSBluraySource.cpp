@@ -29,10 +29,12 @@ using namespace std::chrono_literals;
 
 #if defined(HAVE_LIBBLURAY)
 #include <libbluray/bluray.h>
+#include <libbluray/clpi_data.h>
 #endif
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <thread>
 #include "threads/CriticalSection.h"
 
@@ -198,6 +200,79 @@ void CDSBlurayStream::NoteGraphRunning()
   CLog::Log(LOGINFO, "{} - playback has started, the disc may run on from its opening bytes",
             __FUNCTION__);
   stream->m_holdingOpeningBytes = false;
+}
+
+#if defined(HAVE_LIBBLURAY)
+namespace
+{
+// The splitter learns the streams from the opening bytes, which come from the first clip
+std::vector<std::string> ProgrammeLanguages(BLURAY* bd, bool (*wanted)(uint8_t codingType))
+{
+  std::vector<std::string> languages;
+  CLPI_CL* clip = bd_get_clpi(bd, 0);
+  if (!clip)
+    return languages;
+
+  for (unsigned int i = 0; i < clip->program.num_prog; ++i)
+  {
+    const CLPI_PROG& program = clip->program.progs[i];
+    for (unsigned int j = 0; j < program.num_streams; ++j)
+    {
+      const CLPI_PROG_STREAM& entry = program.streams[j];
+      if (wanted(entry.coding_type))
+        languages.emplace_back(entry.lang, strnlen(entry.lang, sizeof(entry.lang)));
+    }
+  }
+  bd_free_clpi(clip);
+  return languages;
+}
+
+bool IsSubtitle(uint8_t codingType)
+{
+  return codingType == BLURAY_STREAM_TYPE_SUB_PG;
+}
+
+bool IsAudio(uint8_t codingType)
+{
+  switch (codingType)
+  {
+    case BLURAY_STREAM_TYPE_AUDIO_MPEG1:
+    case BLURAY_STREAM_TYPE_AUDIO_MPEG2:
+    case BLURAY_STREAM_TYPE_AUDIO_LPCM:
+    case BLURAY_STREAM_TYPE_AUDIO_AC3:
+    case BLURAY_STREAM_TYPE_AUDIO_DTS:
+    case BLURAY_STREAM_TYPE_AUDIO_TRUHD:
+    case BLURAY_STREAM_TYPE_AUDIO_AC3PLUS:
+    case BLURAY_STREAM_TYPE_AUDIO_DTSHD:
+    case BLURAY_STREAM_TYPE_AUDIO_DTSHD_MASTER:
+    case BLURAY_STREAM_TYPE_AUDIO_AC3PLUS_SECONDARY:
+    case BLURAY_STREAM_TYPE_AUDIO_DTSHD_SECONDARY:
+      return true;
+    default:
+      return false;
+  }
+}
+} // namespace
+#endif
+
+std::vector<std::string> CDSBlurayStream::SubtitleLanguages()
+{
+#if defined(HAVE_LIBBLURAY)
+  CDSBlurayStream* stream = m_feeding;
+  if (stream && stream->m_bd)
+    return ProgrammeLanguages(stream->m_bd, IsSubtitle);
+#endif
+  return {};
+}
+
+std::vector<std::string> CDSBlurayStream::AudioLanguages()
+{
+#if defined(HAVE_LIBBLURAY)
+  CDSBlurayStream* stream = m_feeding;
+  if (stream && stream->m_bd)
+    return ProgrammeLanguages(stream->m_bd, IsAudio);
+#endif
+  return {};
 }
 
 bool CDSBlurayStream::HandBackToTheDisc()
@@ -684,6 +759,7 @@ HRESULT CDSBlurayStream::OpenTitle(const std::string& kodiPath)
   m_length = static_cast<LONGLONG>(bd_get_title_size(m_bd));
   m_position = 0;
   m_bdPosition = 0;
+  m_feeding = this;
 
   CLog::Log(LOGINFO, "{} - playing title {} of {} directly, {} bytes", __FUNCTION__, title,
             titleCount, m_length);
