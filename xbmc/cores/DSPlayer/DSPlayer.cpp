@@ -76,6 +76,11 @@
 #include "DSFilterVersion.h"
 #include "DVDFileInfo.h"
 
+#include <chrono>
+
+#include <Psapi.h>
+#include <TlHelp32.h>
+
 #include "ServiceBroker.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
@@ -593,6 +598,87 @@ bool CDSPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options)
   return OpenFileInternal(fileItem);
 }
 
+namespace
+{
+// Whether a thread started in madVR's module still runs
+bool MadvrThreadsRunning()
+{
+  using QueryThread = LONG(WINAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+  static const auto queryThread = reinterpret_cast<QueryThread>(
+      GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread"));
+  const HMODULE madvr = GetModuleHandleW(L"madVR64.ax");
+  MODULEINFO module{};
+  if (!queryThread || !madvr ||
+      !GetModuleInformation(GetCurrentProcess(), madvr, &module, sizeof(module)))
+    return false;
+
+  const auto begin = reinterpret_cast<uintptr_t>(module.lpBaseOfDll);
+  const auto end = begin + module.SizeOfImage;
+  const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+  if (snapshot == INVALID_HANDLE_VALUE)
+    return false;
+
+  bool running = false;
+  THREADENTRY32 entry{};
+  entry.dwSize = sizeof(entry);
+  for (BOOL more = Thread32First(snapshot, &entry); more && !running;
+       more = Thread32Next(snapshot, &entry))
+  {
+    if (entry.th32OwnerProcessID != GetCurrentProcessId())
+      continue;
+    const HANDLE thread = OpenThread(THREAD_QUERY_INFORMATION, FALSE, entry.th32ThreadID);
+    if (!thread)
+      continue;
+    uintptr_t start = 0;
+    constexpr ULONG ThreadQuerySetWin32StartAddress = 9;
+    if (queryThread(thread, ThreadQuerySetWin32StartAddress, &start, sizeof(start), nullptr) == 0)
+      running = start >= begin && start < end;
+    CloseHandle(thread);
+  }
+  CloseHandle(snapshot);
+  return running;
+}
+} // namespace
+
+void CDSPlayer::HandBackDisplay()
+{
+  // Kodi hands the display back to the GUI resolution once playback has stopped. madVR's own
+  // threads go on for a while after the graph released it, and a display change reaching them
+  // in that time crashes them. Make the change once they are gone; the same choice made again
+  // by CGraphicContext::SetFullScreenVideo then finds nothing left to change. Not when another
+  // file is opened straight after: the application leaves the display to that one. Unless this
+  // one is frame packed and that one is not, as a mode is only looked for among those as 3D as
+  // the current one.
+  auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+  const int adjust = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+      CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE);
+  if (!CServiceBroker::GetAppMessenger()->IsProcessThread() || !gfx.IsFullScreenRoot() ||
+      adjust == ADJUST_REFRESHRATE_ON_START)
+    return;
+
+  const RESOLUTION gui = CDisplaySettings::GetInstance().GetCurrentResolution();
+  const RESOLUTION target = gui > RES_DESKTOP ? gui : RES_DESKTOP;
+  if (gfx.GetVideoResolution() == target)
+    return;
+
+  // One of them may be waiting on a window of this thread, so keep taking what is sent to it
+  const auto start = std::chrono::steady_clock::now();
+  bool running;
+  while ((running = MadvrThreadsRunning()) &&
+         std::chrono::steady_clock::now() - start < std::chrono::seconds(5))
+  {
+    MsgWaitForMultipleObjects(0, nullptr, FALSE, 20, QS_SENDMESSAGE);
+    MSG msg;
+    PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+  }
+  CLog::Log(LOGINFO, "{} - madVR's threads {} after {} ms", __FUNCTION__,
+            running ? "still run" : "are gone",
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start)
+                .count());
+  gfx.SetVideoResolution(target, false);
+}
+
 void CDSPlayer::RestoreWindowsHdr()
 {
   if (!m_restoreWindowsHdr)
@@ -700,6 +786,8 @@ bool CDSPlayer::CloseFile(bool reopen)
       CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()->GetNextItem();
   const bool framePackedNext =
       CDSFramePacking::Active() && next && CDSFramePacking::WillFramePack(*next);
+  const bool handBackDisplay = !reopen && !m_keepDiscOpen && m_isMadvr &&
+                               (!next || (CDSFramePacking::Active() && !framePackedNext));
 
   // Taking the graph apart destroys the video renderer, and madVR only finishes going away
   // on the thread that built the graph; asked from anywhere else it never comes back. That
@@ -733,6 +821,9 @@ bool CDSPlayer::CloseFile(bool reopen)
 
   CLog::Log(LOGDEBUG, "{} - releasing the renderer", __FUNCTION__);
   m_renderManager.UnInit();
+
+  if (handBackDisplay)
+    HandBackDisplay();
 
   if (!reopen && !m_keepDiscOpen)
     RestoreWindowsHdr();

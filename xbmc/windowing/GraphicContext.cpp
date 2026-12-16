@@ -433,6 +433,12 @@ void CGraphicContext::SetFullScreenVideo(bool bOnOff)
     else
     {
       bool allowDesktopRes = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE) == ADJUST_REFRESHRATE_ALWAYS;
+#if HAS_DS_PLAYER
+      // madVR goes on drawing the video under the GUI, and has crashed on being taken down a
+      // little after a display change: the display goes back once the playback has stopped
+      if (appPlayer->ReadyDS(DIRECTSHOW_RENDERER_MADVR))
+        allowDesktopRes = false;
+#endif
       if (!allowDesktopRes)
       {
         if (appPlayer->IsPlayingVideo())
