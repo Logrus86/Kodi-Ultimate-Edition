@@ -252,6 +252,46 @@ void RemoveDuplicatePlaylists(std::vector<PlaylistInformation>& playlists)
                 { return duplicatePlaylists.contains(p.playlist); });
 }
 
+/*!
+ \brief The stereo mode the library gives the video of a Blu-ray 3D disc, empty for any other.
+ The disc's index declares the 3D, which a playlist without the MVC view, such as the 2D one of a
+ 3D disc, does not show.
+ */
+std::string GetStereoModeFromIndex(const CURL& url)
+{
+  constexpr std::string_view INDX_HEADER{"INDX"};
+  // index.bdmv is a small table of contents - anything larger is not one
+  constexpr int64_t MAX_FILE_SIZE{64 * 1024};
+  // AppInfoBDMV follows the start addresses and 24 reserved bytes: its length, then a byte of flags
+  constexpr size_t APP_INFO_FLAGS_OFFSET{44};
+  constexpr uint8_t SS_CONTENT_EXIST_FLAG{0x20};
+
+  CFile file;
+  if (!file.Open(URIUtils::AddFileToFolder(url.GetHostName(), "BDMV", "index.bdmv")))
+    return {};
+
+  const int64_t size{file.GetLength()};
+  if (size <= static_cast<int64_t>(APP_INFO_FLAGS_OFFSET) || size > MAX_FILE_SIZE)
+    return {};
+
+  std::vector<char> buffer(APP_INFO_FLAGS_OFFSET + 1);
+  size_t total{0};
+  while (total < buffer.size())
+  {
+    const ssize_t read{file.Read(buffer.data() + total, buffer.size() - total)};
+    if (read <= 0)
+      return {};
+    total += static_cast<size_t>(read);
+  }
+
+  if (std::string_view(buffer.data(), INDX_HEADER.size()) != INDX_HEADER ||
+      (static_cast<uint8_t>(buffer[APP_INFO_FLAGS_OFFSET]) & SS_CONTENT_EXIST_FLAG) == 0)
+    return {};
+
+  // As the stream parser gives a playlist in which it finds the MVC view
+  return "left_right";
+}
+
 bool SetStreamDetails(const CURL& url,
                       const std::string& realPath,
                       CFileItem& item,
@@ -261,6 +301,9 @@ bool SetStreamDetails(const CURL& url,
   if (!GetPlaylistInfoFromDisc(url, realPath, title.playlist, StreamDetails::INCLUDE, title,
                                clipCache))
     return false;
+
+  if (!title.videoStreams.empty() && title.videoStreams[0].stereoMode.empty())
+    title.videoStreams[0].stereoMode = GetStereoModeFromIndex(url);
 
   // Video stream (first one only)
   CVideoInfoTag* info{item.GetVideoInfoTag()};
