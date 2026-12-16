@@ -1090,6 +1090,13 @@ void CWinSystemWin32::UpdateResolutions()
     res.iSubtitles = res.iHeight;
     res.strMode = StringUtils::Format("{}: {}x{} @ {:.2f}Hz", monitorName, res.iWidth, res.iHeight,
                                       res.fRefreshRate);
+    // A frame packing 3D mode carries two views one above the other with a gap of 1/24 of a
+    // view between them, which the top-and-bottom stereo GUI lays itself out around
+    if ((res.iWidth == 1920 && res.iHeight == 2205) || (res.iWidth == 1280 && res.iHeight == 1470))
+    {
+      res.dwFlags |= D3DPRESENTFLAG_MODE3DTB;
+      res.iBlanking = res.iHeight / 49;
+    }
     GetGfxContext().ResetOverscan(res);
     res.strOutput = strOutput;
 

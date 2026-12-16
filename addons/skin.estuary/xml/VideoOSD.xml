@@ -202,13 +202,29 @@
 						<onclick>ActivateWindow(1101)</onclick>
 					</control>
 					<control type="radiobutton" id="70047">
-						<include content="OSDButton">
-							<param name="texture" value="osd/fullscreen/buttons/stereoscopic.png"/>
-						</include>
-						<visible>VideoPlayer.IsStereoscopic</visible>
-						<onclick>SetProperty(settingsdialog_content,3d,home)</onclick>
-						<onclick>SetProperty(settingsdialog_header,$LOCALIZE[36501],home)</onclick>
-						<onclick>ActivateWindow(1101)</onclick>
+						<textureradioonfocus colordiffuse="white">osd/fullscreen/buttons/stereoscopic-on.png</textureradioonfocus>
+						<textureradioonnofocus>osd/fullscreen/buttons/stereoscopic-on.png</textureradioonnofocus>
+						<textureradioofffocus colordiffuse="white">osd/fullscreen/buttons/stereoscopic.png</textureradioofffocus>
+						<textureradiooffnofocus>osd/fullscreen/buttons/stereoscopic.png</textureradiooffnofocus>
+						<textureradioondisabled colordiffuse="disabled">osd/fullscreen/buttons/stereoscopic-on.png</textureradioondisabled>
+						<textureradiooffdisabled colordiffuse="disabled">osd/fullscreen/buttons/stereoscopic.png</textureradiooffdisabled>
+						<texturefocus colordiffuse="button_focus">osd/fullscreen/buttons/button-fo.png</texturefocus>
+						<width>76</width>
+						<animation center="38,38" effect="zoom" end="100" reversible="false" start="95" time="480" tween="back">Focus</animation>
+						<height>76</height>
+						<radiowidth>74</radiowidth>
+						<radioheight>74</radioheight>
+						<font></font>
+						<texturenofocus />
+						<radioposx>1</radioposx>
+						<radioposy>0</radioposy>
+						<visible>VideoPlayer.IsStereoscopic | String.IsEqual(Window(home).Property(DSPlayer.FramePacking),true)</visible>
+						<!-- DSPlayer playing a Blu-ray 3D disc frame packed: the button swaps the eyes -->
+						<selected>String.IsEqual(Window(home).Property(DSPlayer.FramePacking.SwapEyes),true)</selected>
+						<onclick condition="String.IsEqual(Window(home).Property(DSPlayer.FramePacking),true)">Action(dsplayerswapeyes)</onclick>
+						<onclick condition="!String.IsEqual(Window(home).Property(DSPlayer.FramePacking),true)">SetProperty(settingsdialog_content,3d,home)</onclick>
+						<onclick condition="!String.IsEqual(Window(home).Property(DSPlayer.FramePacking),true)">SetProperty(settingsdialog_header,$LOCALIZE[36501],home)</onclick>
+						<onclick condition="!String.IsEqual(Window(home).Property(DSPlayer.FramePacking),true)">ActivateWindow(1101)</onclick>
 					</control>
 					<control type="radiobutton" id="70048">
 						<include content="OSDButton">

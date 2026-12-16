@@ -21,6 +21,7 @@
 #if HAS_DS_PLAYER
 
 #include "RenderDSManager.h"
+#include "cores/DSPlayer/DSFramePacking.h"
 #include "cores/VideoPlayer/Videorenderers/RenderFlags.h"
 #include "threads/SingleLock.h"
 #include "threads/SystemClock.h"
@@ -779,6 +780,7 @@ void CRenderDSManager::UpdateResolution()
       CLog::Log(LOGDEBUG, "{} gui resolution updated by external display change event", __FUNCTION__);
       CServiceBroker::GetWinSystem()->GetGfxContext().SetVideoResolution(m_Resolution,false);
       UpdateDisplayLatency();
+      CDSFramePacking::NoteGuiResolution(m_Resolution);
     }
     m_bTriggerDisplayChange = false;
     //m_playerPort->VideoParamsChange();
@@ -836,6 +838,23 @@ void CRenderDSManager::DisplayChange(bool bExternalChange)
 #endif
   
   RESOLUTION res = CDisplaySettings::GetResolutionFromString(sRes);
+
+  // The lookup above does not find the mode the display is in and leaves the GUI at the
+  // desktop resolution, which is the right size for every mode of the desktop's size. A frame
+  // packing mode has to be known for what it is: the GUI lays itself out around its views.
+  if (CDSFramePacking::IsFramePackedSize(width, height))
+  {
+    for (size_t i = RES_CUSTOM; i < CDisplaySettings::GetInstance().ResolutionInfoSize(); ++i)
+    {
+      const RESOLUTION_INFO& info = CDisplaySettings::GetInstance().GetResolutionInfo(i);
+      if (info.iScreenWidth == width && info.iScreenHeight == height &&
+          std::abs(info.fRefreshRate - refreshRate) < 0.01f)
+      {
+        res = static_cast<RESOLUTION>(i);
+        break;
+      }
+    }
+  }
   RESOLUTION_INFO res_info = CDisplaySettings::GetInstance().GetResolutionInfo(res);
 
   if (bExternalChange)

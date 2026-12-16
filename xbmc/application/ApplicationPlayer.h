@@ -51,6 +51,10 @@ public:
    \brief Whether a file waits to be opened once the playing one is closed.
    */
   bool HasNextItem() const { return m_nextItem.pItem != nullptr; }
+  /*!
+   \brief The file that waits to be opened once the playing one is closed, or nullptr.
+   */
+  const CFileItem* GetNextItem() const { return m_nextItem.pItem.get(); }
   void SetPlaySpeed(float speed);
   void SetTempo(float tempo);
   void FrameAdvance(int frames);

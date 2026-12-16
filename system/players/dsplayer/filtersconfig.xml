@@ -252,6 +252,12 @@
      <osdname>(i) LAV Splitter</osdname>
      <guid>{171252A0-8820-4AFE-9DF8-5C92B2D66B04}</guid>
     </filter>
+    <!-- MPC-BE's video decoder, for its frame packed MVC output, see CDSFramePacking -->
+    <filter name="mpcvideodec_fp" type="videodec">
+     <path>MPCVideoDec/MPCVideoDec.ax</path>
+     <osdname>(i) MPC Video Decoder</osdname>
+     <guid>{008BAC12-FBAF-497b-9670-BC6F6FBAE2C4}</guid>
+    </filter>
     <filter name="xysubfilter_internal" type="subs">
      <path>XySubFilter/XySubFilter.dll</path>
      <osdname>(i) XySubFilter</osdname>

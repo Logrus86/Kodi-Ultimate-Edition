@@ -28,6 +28,7 @@
 #include "DSBlurayNavigator.h"
 #include "DSDvdNavigator.h"
 #include "Filters/DSBluraySource.h"
+#include "DSFramePacking.h"
 #include "Filters/DSDvdSource.h"
 #include "DSUtil/DSUtil.h" // unload loaded filters
 #include "SComCli.h"
@@ -695,6 +696,11 @@ bool CDSPlayer::CloseFile(bool reopen)
   // drawing stop, and know that it has, before anything is taken apart.
   m_renderManager.StopRenderingIntoDirectShow();
 
+  const CFileItem* next =
+      CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()->GetNextItem();
+  const bool framePackedNext =
+      CDSFramePacking::Active() && next && CDSFramePacking::WillFramePack(*next);
+
   // Taking the graph apart destroys the video renderer, and madVR only finishes going away
   // on the thread that built the graph; asked from anywhere else it never comes back. That
   // only matters when a navigated disc rebuilds its graph, which is driven from the graph
@@ -702,11 +708,13 @@ bool CDSPlayer::CloseFile(bool reopen)
   // in place has always worked, and where waiting on another thread would be the deadlock
   // madVR is famous for here.
   CLog::Log(LOGDEBUG, "{} - closing the graph", __FUNCTION__);
+  CDSFramePacking::ReleaseDecoder();
   if (m_keepDiscOpen && m_threadID && ::GetCurrentThreadId() != m_threadID)
     PostMessage(new CDSMsg(CDSMsg::PLAYER_CLOSE_GRAPH), true);
   else
     g_dsGraph->CloseFile();
   CLog::Log(LOGDEBUG, "{} - graph closed", __FUNCTION__);
+  CDSFramePacking::Finish(framePackedNext);
 
   PlayerState = DSPLAYER_CLOSED;
 
@@ -1091,8 +1099,12 @@ void CDSPlayer::Process()
   // Set the selected video renderer
   SetCurrentVideoRenderer(CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(CSettings::SETTING_DSPLAYER_VIDEORENDERER));
 
-  // Create DirectShow Graph
-  hr = g_dsGraph->SetFile(m_currentFileItem, m_PlayerOptions);
+  // Create DirectShow Graph. A 3D disc gets a graph of its own when madVR draws the picture and
+  // the display offers a frame packing mode; the item the application knows stays as it is.
+  CFileItem graphItem(m_currentFileItem);
+  if (m_CurrentVideoRenderer == DIRECTSHOW_RENDERER_MADVR)
+    CDSFramePacking::Prepare(graphItem);
+  hr = g_dsGraph->SetFile(graphItem, m_PlayerOptions);
 
   if (FAILED(hr))
   {
@@ -1816,6 +1828,9 @@ MenuType CDSPlayer::GetSupportedMenuType() const
 
 bool CDSPlayer::OnAction(const CAction &action)
 {
+  if (action.GetID() == ACTION_DSPLAYER_SWAP_STEREO_EYES)
+    return CDSFramePacking::SwapEyes();
+
   if (IDSDiscNavigator* navigator = IDSDiscNavigator::Playing())
   {
     // Answered before anything looks at IsInMenu(), because being unable to reach this while

@@ -26,6 +26,7 @@
 
 #include "FGLoader.h"
 #include "DSBlurayProbe.h"
+#include "DSFramePacking.h"
 #include "Filters/DSBluraySource.h"
 #include "Filters/DSDvdSource.h"
 #include "DSPlayer.h"
@@ -811,6 +812,8 @@ HRESULT CFGLoader::InsertFilter(const std::string& filterName, SFilterInfos& f)
     }
     if (filterName == CGraphFilters::INTERNAL_XYSUBFILTER || filterName == CGraphFilters::INTERNAL_XYVSFILTER)
       f.internalFilter = true;
+    if (filterName == "mpcvideodec_fp")
+      CDSFramePacking::SetDecoder(f.pBF);
 
     f.osdname = filter->GetName();
     if (filter->GetType() == CFGFilter::INTERNAL)

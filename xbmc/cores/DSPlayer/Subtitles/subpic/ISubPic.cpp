@@ -23,6 +23,7 @@
 #include "ISubPic.h"
 #include "..\DSUtil\DSUtil.h"
 #include "utils/StdString.h"
+#include "cores/DSPlayer/DSFramePacking.h"
 
 //
 // ISubPicImpl
@@ -1053,7 +1054,18 @@ void ISubPicAllocatorPresenterImpl::AlphaBltSubPic(Com::SmartSize size, SubPicDe
   if(m_pSubPicQueue->LookupSubPic(m_rtNow, pSubPic))
   {
     Com::SmartRect rcSource, rcDest;
-    if (SUCCEEDED (pSubPic->GetSourceAndDest(&size, rcSource, rcDest)))
+    if (CDSFramePacking::Active())
+    {
+      // Laid out for one view, see SetPosition, and drawn into both
+      Com::SmartSize eye(size.cx, CDSFramePacking::EyeHeight(size.cy));
+      if (SUCCEEDED(pSubPic->GetSourceAndDest(&eye, rcSource, rcDest)))
+      {
+        pSubPic->AlphaBlt(rcSource, rcDest, pTarget);
+        rcDest.OffsetRect(0, CDSFramePacking::SecondEyeTop(size.cy));
+        pSubPic->AlphaBlt(rcSource, rcDest, pTarget);
+      }
+    }
+    else if (SUCCEEDED (pSubPic->GetSourceAndDest(&size, rcSource, rcDest)))
       pSubPic->AlphaBlt(rcSource, rcDest, pTarget);
 /*    SubPicDesc spd;
     pSubPic->GetDesc(spd);
@@ -1091,6 +1103,14 @@ STDMETHODIMP_(SIZE) ISubPicAllocatorPresenterImpl::GetVideoSize(bool fCorrectAR)
 
 STDMETHODIMP_(void) ISubPicAllocatorPresenterImpl::SetPosition(RECT w, RECT v)
 {
+  // A frame packed picture holds the two views one above the other: subtitles are laid out for
+  // the top one, and AlphaBltSubPic draws them into both
+  if (CDSFramePacking::Active())
+  {
+    w.bottom = w.top + CDSFramePacking::EyeHeight(w.bottom - w.top);
+    v.bottom = v.top + CDSFramePacking::EyeHeight(v.bottom - v.top);
+  }
+
   bool fWindowPosChanged = !!(m_WindowRect != w);
   bool fWindowSizeChanged = !!(m_WindowRect.Size() != Com::SmartRect(w).Size());
 
