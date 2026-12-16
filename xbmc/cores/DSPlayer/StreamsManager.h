@@ -504,6 +504,7 @@ public:
 private:
   void DisconnectCurrentSubtitlePins(void);
   IPin *GetFirstSubtitlePin(void);
+  void ShowThroughMadvr();
   static void InternalDeleteSubtitleManager(ISubManager* pManager);
 
   std::vector<CDSStreamDetailSubtitle *> m_subtitleStreams;

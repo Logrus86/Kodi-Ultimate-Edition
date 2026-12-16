@@ -35,6 +35,7 @@ public:
   HRESULT InsertPassThruFilter(IGraphBuilder* pGB);
   HRESULT LoadExternalSubtitle(const wchar_t* subPath, ISubStream** pSubPic);
   HRESULT SetSubPicProviderToInternal();
+  HRESULT GetSubPicProvider(ISubPicProvider** ppProvider);
 
   HRESULT AlphaBlt(Com::SmartRect& pSrc, Com::SmartRect& pDest, Com::SmartRect& renderRect);
 

@@ -389,6 +389,14 @@ void CSubManager::Free()
   m_pAllocator = NULL;
 }
 
+HRESULT CSubManager::GetSubPicProvider(ISubPicProvider** ppProvider)
+{
+  if (!m_pSubPicQueue)
+    return E_FAIL;
+
+  return m_pSubPicQueue->GetSubPicProvider(ppProvider);
+}
+
 HRESULT CSubManager::SetSubPicProviderToInternal()
 {
   if (! m_pInternalSubStream)
