@@ -14,6 +14,8 @@
 #include "FileItemList.h"
 #include "ServiceBroker.h"
 #include "filesystem/StackDirectory.h"
+#include "guilib/GUIComponent.h"
+#include "guilib/StereoscopicsManager.h"
 #include "guilib/Texture.h"
 #include "network/NetworkFileItemClassify.h"
 #include "playlists/PlayListFileItemClassify.h"
@@ -753,6 +755,12 @@ bool CDVDFileInfo::DemuxerToStreamDetails(const std::shared_ptr<CDVDInputStream>
   details.Reset();
 
   const CURL pathToUrl(path);
+
+  // A file without stereo metadata is known by its name, as the player knows it
+  std::string stereoModeByName;
+  if (CGUIComponent* gui{CServiceBroker::GetGUI()})
+    stereoModeByName = gui->GetStereoscopicsManager().DetectStereoModeByString(path);
+
   for (CDemuxStream* stream : pDemux->GetStreams())
   {
     if (stream->type == StreamType::VIDEO && !(stream->flags & AV_DISPOSITION_ATTACHED_PIC))
@@ -766,7 +774,7 @@ bool CDVDFileInfo::DemuxerToStreamDetails(const std::shared_ptr<CDVDInputStream>
         p->m_fAspect = (float)p->m_iWidth / p->m_iHeight;
       p->m_strCodec = pDemux->GetStreamCodecName(stream->demuxerId, stream->uniqueId);
       p->m_iDuration = pDemux->GetStreamLength();
-      p->m_strStereoMode = vstream->stereo_mode;
+      p->m_strStereoMode = vstream->stereo_mode.empty() ? stereoModeByName : vstream->stereo_mode;
       p->m_strLanguage = vstream->language.AsIso6392B();
       p->m_strHdrType = CStreamDetails::HdrTypeToString(vstream->hdr_type);
       if (vstream->hdr_type == StreamHdrType::HDR_TYPE_DOLBYVISION)
