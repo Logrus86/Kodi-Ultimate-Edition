@@ -1122,12 +1122,19 @@ void CDSPlayer::Process()
   CDSBlurayStream::NoteGraphBuilt();
   CDSDvdStream::NoteGraphBuilt();
 
-  m_hReadyEvent.Set();
-
+  // Before the opener is let go: opening the next file from the application's stop handling, it
+  // asks straight away whether video is playing, and hearing no puts the display back to the GUI
+  // resolution in the middle of this one starting
   if (PlayerState != DSPLAYER_ERROR)
   {
     m_HasVideo = true;
     m_HasAudio = true;
+  }
+
+  m_hReadyEvent.Set();
+
+  if (PlayerState != DSPLAYER_ERROR)
+  {
 
     // Select Audio Stream, Delay
     CLog::Log(LOGDEBUG, "{} - choosing the audio stream", __FUNCTION__);

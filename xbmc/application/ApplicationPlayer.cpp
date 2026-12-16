@@ -122,7 +122,9 @@ bool CApplicationPlayer::OpenFile(const CFileItem& item, const CPlayerOptions& o
     if (player->m_name != newPlayer)
       needToClose = true;
 
-    if (player->m_type != "video" && player->m_type != "remote" && player->m_type != "dsplayer")
+    // DSPlayer cannot open a file over the one it is playing: the stop it announces for the
+    // first sets the application's own teardown off in the middle of opening the second
+    if (player->m_type != "video" && player->m_type != "remote")
       needToClose = true;
 
 #if HAS_DS_PLAYER
@@ -152,7 +154,9 @@ bool CApplicationPlayer::OpenFile(const CFileItem& item, const CPlayerOptions& o
       CLog::Log(LOGDEBUG, "{} - closing the current player first, the open waits for the end",
                 __FUNCTION__);
       CloseFile();
-      if (player->m_name != newPlayer)
+      // A DSPlayer that has closed one file stops the next one it opens after a few seconds,
+      // so the next file gets a new one
+      if (player->m_name != newPlayer || player->m_type == "dsplayer")
       {
         std::unique_lock lock(m_playerLock);
         m_pPlayer.reset();
