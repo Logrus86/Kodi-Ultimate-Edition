@@ -1127,6 +1127,22 @@ int CStreamsManager::GetSubtitleCount()
   return m_subfilterStreams.size();
 }
 
+//! The codec names the skins map to labels, as Kodi's own player reports them
+static std::string SubtitleCodecName(const GUID& subtype)
+{
+  if (subtype == MEDIASUBTYPE_UTF8)
+    return "subrip";
+  if (subtype == MEDIASUBTYPE_ASS || subtype == MEDIASUBTYPE_ASS2)
+    return "ass";
+  if (subtype == MEDIASUBTYPE_SSA)
+    return "ssa";
+  if (subtype == MEDIASUBTYPE_HDMVSUB)
+    return "hdmv_pgs_subtitle";
+  if (subtype == MEDIASUBTYPE_VOBSUB)
+    return "dvd_subtitle";
+  return {};
+}
+
 void CStreamsManager::GetSubtitleInfo(int iStream, SubtitleStreamInfo& strStreamName)
 {
   if (!m_bHasSubsFilter)
@@ -1137,6 +1153,8 @@ void CStreamsManager::GetSubtitleInfo(int iStream, SubtitleStreamInfo& strStream
     // The ISO language is needed by the GUI to resolve a readable language, otherwise
     // every subtitle ends up labelled "Unknown"
     strStreamName.language = KODI::LANGUAGE::CLanguageTag::Parse(strStreamLang);
+    if (iStream >= 0 && iStream < static_cast<int>(SubtitleManager->GetSubtitles().size()))
+      strStreamName.codecName = SubtitleCodecName(SubtitleManager->GetSubtitles()[iStream]->subtype);
     return;
   }
 
@@ -1152,6 +1170,7 @@ void CStreamsManager::GetSubtitleInfo(int iStream, SubtitleStreamInfo& strStream
     {
       strStreamName.name = (*it)->displayname;
       strStreamName.language = KODI::LANGUAGE::CLanguageTag::Parse((*it)->isolang);
+      strStreamName.codecName = SubtitleCodecName((*it)->subtype);
       
     }
   }

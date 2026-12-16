@@ -821,6 +821,10 @@ void CDSPlayer::GetAudioStreamInfo(int index, AudioStreamInfo& info) const
 
 void CDSPlayer::GetSubtitleStreamInfo(int index, SubtitleStreamInfo& info) const
 {
+  // GetSubtitle() only reads
+  if (index == CURRENT_STREAM)
+    index = const_cast<CDSPlayer*>(this)->GetSubtitle();
+
   if (CDSDvdNavigator* dvd = CDSDvdNavigator::Get())
   {
     const int discTracks = dvd->SubtitleCount();
