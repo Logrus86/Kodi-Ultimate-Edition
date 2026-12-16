@@ -470,8 +470,9 @@ HRESULT CHdmvSub::GetTextureSize (uint32_t pos, SIZE& MaxTextureSize, SIZE& Vide
 
     MaxTextureSize.cx = VideoSize.cx = pObject->m_videoDescriptor.nVideoWidth;
     MaxTextureSize.cy = VideoSize.cy = pObject->m_videoDescriptor.nVideoHeight;
-    VideoTopLeft.x = 0;
-    VideoTopLeft.y = 0;
+    // Render draws the objects from the top left of the area they cover, see GetTopLeft
+    VideoTopLeft.x = pRect.left;
+    VideoTopLeft.y = pRect.top;
 
 
 
