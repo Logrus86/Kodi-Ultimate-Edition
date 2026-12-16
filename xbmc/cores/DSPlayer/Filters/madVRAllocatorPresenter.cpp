@@ -30,6 +30,7 @@
 #include "PixelShaderList.h"
 #include "DSDvdNavigator.h"
 #include "DSPlayer.h"
+#include "DSFramePacking.h"
 #include "utils/log.h"
 #include "utils/SystemInfo.h"
 #include "ServiceBroker.h"
@@ -148,17 +149,35 @@ STDMETHODIMP CmadVRAllocatorPresenter::NonDelegatingQueryInterface(REFIID riid, 
 
 void CmadVRAllocatorPresenter::SetResolution()
 {
-  ULONGLONG frameRate;
-  float fps;
+  ULONGLONG frameRate = 0;
+  float fps = 0.0f;
 
 
   if (Com::SComQIPtr<IMadVRInfo> pInfo = m_pDXR.p)
   {
-    pInfo->GetUlonglong("frameRate", &frameRate);
-    fps = 10000000.0 / frameRate;
+    if (SUCCEEDED(pInfo->GetUlonglong("frameRate", &frameRate)) && frameRate)
+      fps = 10000000.0 / frameRate;
   }
 
   SIZE nativeVideoSize = GetVideoSize(false);
+
+  // A frame packed picture only reaches a 3D display in a mode of exactly its size, whatever
+  // the refresh rate setting says
+  if (CDSFramePacking::Active())
+  {
+    const RESOLUTION res = CDSFramePacking::DisplayMode(fps, nativeVideoSize.cx);
+    if (res != RES_INVALID)
+    {
+      const bool changed = SetResolutionInternal(res);
+      CLog::Log(LOGINFO, "{} frame packing mode {} {}", __FUNCTION__,
+                CDisplaySettings::GetInstance().GetResolutionInfo(res).strMode,
+                changed ? "set" : "already set or refused");
+      // A display left in the mode by a 3D film played just before brings no display change
+      CDSFramePacking::NoteGuiResolution(
+          CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution());
+      return;
+    }
+  }
   int minBefore = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_iMinuteNoAdjust;
   LONG minMillisecBefore = 60000 * minBefore;
   CRefTime vidDuration = CRefTime(CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoDuration);
@@ -636,6 +655,15 @@ STDMETHODIMP_(void) CmadVRAllocatorPresenter::SetPosition(RECT w, RECT v)
   }
 
   RenderStereoMode stereoMode = CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoMode();
+
+  // A frame packed picture fills the frame packing mode exactly as it is
+  CRect screen;
+  if (CDSFramePacking::FillScreen(screen))
+  {
+    w = v = {0, 0, static_cast<LONG>(screen.Width()), static_cast<LONG>(screen.Height())};
+    stereoMode = RenderStereoMode::OFF;
+  }
+
   switch (stereoMode)
   {
   case RenderStereoMode::SPLIT_VERTICAL:

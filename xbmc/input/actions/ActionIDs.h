@@ -229,6 +229,8 @@ constexpr const int ACTION_DSPLAYER_USERSETTINGS_2160   = 907;
 //! on screen that it will never act on, and the viewer needs a way out that does not depend
 //! on the player having guessed right.
 constexpr const int ACTION_DSPLAYER_TOGGLE_DISC_INPUT   = 908;
+//! Swaps the eyes of a Blu-ray 3D disc played frame packed
+constexpr const int ACTION_DSPLAYER_SWAP_STEREO_EYES    = 909;
 #endif
 constexpr const int ACTION_PLAYER_PROGRAM_SELECT = 70;
 

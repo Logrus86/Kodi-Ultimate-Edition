@@ -76,6 +76,7 @@ constexpr auto ActionMappings = make_map<ActionName, ActionID>({
     { "loaddsplayersettings2160"     , ACTION_DSPLAYER_USERSETTINGS_2160 },
     { "loaddsplayersettingsatstart" , ACTION_DSPLAYER_USERSETTINGS_ATSTART },
     { "togglediscinput"             , ACTION_DSPLAYER_TOGGLE_DISC_INPUT },
+    { "dsplayerswapeyes"            , ACTION_DSPLAYER_SWAP_STEREO_EYES },
 #endif
     {"playerprogramselect", ACTION_PLAYER_PROGRAM_SELECT},
     {"playerresolutionselect", ACTION_PLAYER_RESOLUTION_SELECT},

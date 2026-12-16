@@ -35,6 +35,7 @@
 #include "video/VideoInfoTag.h"
 #include "utils/StreamDetails.h"
 #include "utils/DSFileUtils.h"
+#include "cores/DSPlayer/DSFramePacking.h"
 #include "utils/URIUtils.h"
 
 #define APPENDIFTEXT(strin,thetype,thetext) if (thetype.length() > 0){                         \
@@ -74,6 +75,11 @@ public:
       CLog::Log(LOGDEBUG, "{}: no Rule parameters", __FUNCTION__);
       return false;
     }
+
+    // A 3D disc played frame packed needs a graph of its own: only the rules written for it
+    // build it, and they build nothing else
+    if (pFileItem.GetProperty(CDSFramePacking::PROPERTY).asString() != m_stereo3d)
+      return false;
 
     // "iso" says only that it is a disc image, not which kind of disc is in it, and the two
     // want entirely different graphs. A rule may therefore also ask what the image holds.
@@ -185,6 +191,7 @@ public:
     APPENDIFTEXT(rule, m_fileName, "filename: {} ")
     APPENDIFTEXT(rule, m_fileTypes, "filetype: {} ");
     APPENDIFTEXT(rule, m_discTypeName, "disc: {} ");
+    APPENDIFTEXT(rule, m_stereo3d, "stereo3d: {} ");
     APPENDIFTEXT(rule, m_Protocols, "protocols: {} ");
     APPENDIFTEXT(rule, m_videoCodec, "video codec: {} ");
     APPENDIFTEXT(rule, m_audioCodec, "audio codec: {} ");
@@ -206,6 +213,8 @@ private:
   CDSFile::DiscType m_discType{CDSFile::DiscType::None};
   //! Only so the rule can describe itself in the log
   std::string m_discTypeName;
+  //! How a 3D disc is played, empty for everything else, see CDSFramePacking
+  std::string m_stereo3d;
   CFilterSelectionRule * m_pSource;
   CFilterSelectionRule * m_pSplitter;
   CFilterSelectionRule * m_pVideo;
@@ -245,6 +254,7 @@ private:
     m_Protocols = CDSXMLUtils::GetString(pRule, "protocols");
     m_videoCodec = CDSXMLUtils::GetString(pRule, "videocodec");
     m_audioCodec = CDSXMLUtils::GetString(pRule, "audiocodec");
+    m_stereo3d = CDSXMLUtils::GetString(pRule, "stereo3d");
     m_bStreamDetails = m_videoCodec.length() > 0 || m_audioCodec.length() > 0;
 
     m_discTypeName = CDSXMLUtils::GetString(pRule, "disctype");

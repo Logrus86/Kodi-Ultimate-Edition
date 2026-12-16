@@ -27,6 +27,9 @@
 #include "settings/SettingsComponent.h"
 #include "utils/DiscsUtils.h"
 #include "utils/URIUtils.h"
+#if HAS_DS_PLAYER
+#include "cores/DSPlayer/DSFramePacking.h"
+#endif
 #include "utils/log.h"
 #include "video/Bookmark.h"
 #include "video/VideoDatabase.h"
@@ -199,6 +202,13 @@ MenuDecision GetMenuDecisions(const CFileItem& item,
   // If already a bluray:// path then playlist selection may not be needed
   // Unless overridden by context menu 'Choose Playlist' or 'Simple Menu' in settings
   const bool isBlurayPath{URIUtils::IsBlurayPath(item.GetDynPath())};
+
+#if HAS_DS_PLAYER
+  // DSPlayer plays a 3D disc frame packed from the disc's own 3D playlist, whatever is chosen
+  if ((isBluray || isBlurayPath) && defaultPlayer == "DSPlayer" &&
+      CDSFramePacking::WillFramePack(item))
+    return NO_ACTION;
+#endif
 
   const int playbackSetting{CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
       CSettings::SETTING_DISC_PLAYBACK)};

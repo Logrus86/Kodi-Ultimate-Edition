@@ -26,6 +26,7 @@
 
 #include "DSGraph.h"
 #include "DSBlurayNavigator.h"
+#include "DSFramePacking.h"
 #include "DSDvdNavigator.h"
 #include "Filters/DSBluraySource.h"
 #include "Filters/DSDvdSource.h"
@@ -144,6 +145,8 @@ HRESULT CDSGraph::SetFile(const CFileItem& file, const CPlayerOptions &options)
   // if needed set resolution to match fps then set pixelshader & settings for madVR
   const auto& components = CServiceBroker::GetAppComponents();
   
+  // Before the resolution is chosen: a frame packed picture wants a frame packing mode
+  CDSFramePacking::NoteGraphBuilt();
   components.GetComponent<CApplicationPlayer>()->SetResolution();
   components.GetComponent<CApplicationPlayer>()->SetPixelShader();
   components.GetComponent<CApplicationPlayer>()->RestoreSettings();
@@ -392,6 +395,8 @@ void CDSGraph::UpdateWindowPosition()
     CRect vr;
     CRect videoRect;
     vr = CServiceBroker::GetWinSystem()->GetGfxContext().GetViewWindow();
+    // A frame packed picture fills the frame packing mode exactly as it is
+    CDSFramePacking::FillScreen(vr);
     videoRect = CRect(vr);
     videoRect.Intersect(CRect(0, 0, vr.Width(), vr.Height()));
     if (vr.Width() > 0)

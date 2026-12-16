@@ -4,6 +4,7 @@ set(SOURCES ChaptersManager.cpp
             DSDvdNavigator.cpp
             IDSDiscNavigator.cpp
             DSFilterVersion.cpp
+            DSFramePacking.cpp
             DSGraph.cpp
             DSInputStreamPVRManager.cpp
             DSPlayer.cpp
@@ -28,6 +29,7 @@ set(HEADERS ChaptersManager.h
             DSDvdNavigator.h
             IDSDiscNavigator.h
             DSFilterVersion.h
+            DSFramePacking.h
             DSGraph.h
             DSInputStreamPVRManager.h
             DSMessage.h
