@@ -531,6 +531,17 @@ void CStreamsManager::LoadIAMStreamSelectStreamsInternal()
 
     if (group == CStreamDetail::AUDIO)
     {
+      // LAV lists the AC-3 core of a Blu-ray TrueHD stream as a stream of its own: the same
+      // audio in the same language, which there is no reason to pick
+      if (pS.displayname.find(" [sub]") != std::string::npos)
+      {
+        CLog::Log(LOGINFO, "{} Audio stream skipped, the core of the one before : {} - index: {}",
+                  __FUNCTION__, pS.displayname, pS.IAMStreamSelect_Index);
+        delete static_cast<CDSStreamDetailAudio*>(infos);
+        DeleteMediaType(mediaType);
+        continue;
+      }
+
       /* Audio stream */
       if (pS.displayname.find("Undetermined") != std::string::npos)
         pS.displayname = StringUtils::Format("A: Audio %02d", i + 1);
