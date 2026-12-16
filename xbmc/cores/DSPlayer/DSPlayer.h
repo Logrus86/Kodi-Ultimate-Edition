@@ -264,6 +264,7 @@ public:
   void SetAudioCodeDelayInfo(int index = CURRENT_STREAM);
   void RestoreWindowsHdr();
   void HandBackDisplay();
+  void CloseGraphOnItsThread();
 
   //madVR Window
   static LRESULT CALLBACK WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam);

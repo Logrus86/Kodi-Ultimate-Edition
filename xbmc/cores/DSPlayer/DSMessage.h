@@ -113,6 +113,11 @@ public:
     m_event.Wait();
   }
 
+  bool Wait(std::chrono::milliseconds timeout)
+  {
+    return m_event.Wait(timeout);
+  }
+
   /**
    * increase the reference counter by one.
    */
