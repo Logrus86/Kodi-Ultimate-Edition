@@ -3,6 +3,7 @@ set(SOURCES AllocatorCommon.cpp
             asyncrdr.cpp
             BaseSharedRender.cpp
             DSBluraySource.cpp
+            DSBlurayStereo.cpp
             DSDvdSource.cpp
             LavSettings.cpp
             madVRAllocatorPresenter.cpp
@@ -19,6 +20,7 @@ set(HEADERS AllocatorCommon.h
             asyncrdr.h
             BaseSharedRender.h
             DSBluraySource.h
+            DSBlurayStereo.h
             DSDvdSource.h
             IDirectVobSub.h
             IMpaDecFilter.h
