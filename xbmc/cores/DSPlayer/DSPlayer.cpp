@@ -713,6 +713,19 @@ void CDSPlayer::SavePosition()
 {
   CFileItem fileItem(m_currentFileItem);
 
+  // The library may list a disc under one of its playlists, and looks for the position there
+  // rather than under the disc that was opened
+  if (fileItem.HasVideoInfoTag())
+  {
+    const std::string libraryPath = fileItem.GetVideoInfoTag()->m_strFileNameAndPath;
+    if (URIUtils::IsBlurayPath(libraryPath) &&
+        URIUtils::GetDiscFile(libraryPath) == fileItem.GetPath())
+    {
+      fileItem.SetPath(libraryPath);
+      fileItem.SetDynPath(libraryPath);
+    }
+  }
+
   CBookmark bookmark;
   bookmark.timeInSeconds = DS_TIME_TO_SEC(g_dsGraph->GetTime());
   bookmark.totalTimeInSeconds = DS_TIME_TO_SEC(g_dsGraph->GetTotalTime());
