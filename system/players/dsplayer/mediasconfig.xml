@@ -30,11 +30,20 @@
          VIDEO_TS/VIDEO_TS.IFO, which is the same test Kodi's own player uses. A disc folder
          is recognised from its path, so index.bdmv still reaches the Blu-ray rule. -->
     <!-- A Blu-ray 3D disc played frame packed, when the display offers a frame packing mode.
-         CDSFramePacking points it at its 3D playlist on a path Windows can open, where LAV's
-         own Blu-ray demuxer finds the second view, and MPC-BE's video decoder packs the two
-         views into one picture. DSPlayer draws the subtitles itself, once for each eye. -->
+         MPC-BE's video decoder packs the two views into one picture, and DSPlayer draws the
+         subtitles itself, once for each eye. A disc folder is pointed at its 3D playlist,
+         where LAV's own Blu-ray demuxer finds the second view. -->
     <rule name="Blu-ray 3D frame packing" filetypes="mpls" stereo3d="framepacking">
       <source filter="lavfsplitter" />
+      <splitter filter="lavf_splitter" />
+      <video filter="mpcvideodec_fp" />
+      <audio filter="lavaudiodec" />
+    </rule>
+    <!-- LAV cannot open the second view inside a disc image, so the Blu-ray source reads the
+         3D playlist with both views and LAV gets them in one transport stream. -->
+    <rule name="Blu-ray 3D image frame packing" filetypes="iso" disctype="bluray"
+          stereo3d="framepacking">
+      <source filter="internal_bluraysource" />
       <splitter filter="lavf_splitter" />
       <video filter="mpcvideodec_fp" />
       <audio filter="lavaudiodec" />

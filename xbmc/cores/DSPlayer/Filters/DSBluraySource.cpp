@@ -12,8 +12,10 @@
 
 #include "DSBluraySource.h"
 
+#include "DSBlurayStereo.h"
 #include "ServiceBroker.h"
 #include "cores/DSPlayer/DSBlurayNavigator.h"
+#include "cores/DSPlayer/DSFramePacking.h"
 #include "cores/DSPlayer/DSPlayer.h"
 #include "cores/DSPlayer/Utils/DSFileUtils.h"
 #include "utils/StringUtils.h"
@@ -379,6 +381,7 @@ void CDSBlurayStream::Close()
   m_followDisc = false;
 
 #if defined(HAVE_LIBBLURAY)
+  m_stereo.reset();
   if (m_bd)
   {
     bd_close(m_bd);
@@ -406,6 +409,10 @@ HRESULT CDSBlurayStream::Open(const std::string& path)
   m_statsReads = 0;
   m_statsSeeks = 0;
   m_statsSlowestRead = 0.0;
+
+  const int stereoPlaylist = CDSFramePacking::StereoPlaylist(path);
+  if (stereoPlaylist >= 0)
+    return OpenStereo(path, static_cast<uint32_t>(stereoPlaylist));
 
   // Kodi already lets the user say they only ever want the main title. Anything else means
   // the disc should be allowed to present itself.
@@ -832,6 +839,42 @@ HRESULT CDSBlurayStream::OpenPlaylist(const std::string& kodiPath, uint32_t play
 #endif
 }
 
+HRESULT CDSBlurayStream::OpenStereo(const std::string& kodiPath, uint32_t playlist)
+{
+#if !defined(HAVE_LIBBLURAY)
+  return E_FAIL;
+#else
+  std::string path = CDSFile::SmbToUncPath(kodiPath);
+  StringUtils::Replace(path, "/", "\\");
+  path = CDSFile::BlurayDiscRoot(path);
+
+  m_bd = bd_open(path.c_str(), nullptr);
+  if (!m_bd)
+  {
+    CLog::Log(LOGERROR, "{} - libbluray could not open \"{}\"", __FUNCTION__, path.c_str());
+    return E_FAIL;
+  }
+
+  // Selected for what is asked of the disc while it plays, the languages of its streams.
+  // Nothing is read through libbluray's playback.
+  m_stereo = std::make_unique<CDSBlurayStereo>();
+  if (bd_select_playlist(m_bd, playlist) <= 0 || !m_stereo->Open(m_bd, playlist))
+  {
+    CLog::Log(LOGERROR, "{} - 3D playlist {} cannot be read", __FUNCTION__, playlist);
+    Close();
+    return E_FAIL;
+  }
+
+  m_length = m_stereo->Size();
+  m_position = 0;
+  m_feeding = this;
+
+  CLog::Log(LOGINFO, "{} - playing 3D playlist {} with both views, {} bytes", __FUNCTION__,
+            playlist, m_length);
+  return S_OK;
+#endif
+}
+
 HRESULT CDSBlurayStream::SetPointer(LONGLONG llPos)
 {
   if (llPos < 0)
@@ -1133,6 +1176,24 @@ HRESULT CDSBlurayStream::ReadTitle(PBYTE pbBuffer, DWORD dwBytesToRead, LPDWORD 
 #endif
 }
 
+HRESULT CDSBlurayStream::ReadStereo(PBYTE pbBuffer, DWORD dwBytesToRead, LPDWORD pdwBytesRead)
+{
+#if !defined(HAVE_LIBBLURAY)
+  return E_FAIL;
+#else
+  const int64_t got = m_stereo->Read(m_position, pbBuffer, dwBytesToRead);
+  if (got < 0)
+    return E_FAIL;
+
+  m_position += got;
+  if (pdwBytesRead)
+    *pdwBytesRead = static_cast<DWORD>(got);
+
+  // A short read at the end of the playlist is not an error
+  return S_OK;
+#endif
+}
+
 HRESULT CDSBlurayStream::Read(PBYTE pbBuffer,
                               DWORD dwBytesToRead,
                               BOOL bAlign,
@@ -1154,6 +1215,7 @@ HRESULT CDSBlurayStream::Read(PBYTE pbBuffer,
 
   DWORD done = 0;
   const HRESULT hr = m_navigator ? ReadNavigation(pbBuffer, dwBytesToRead, &done)
+                     : m_stereo  ? ReadStereo(pbBuffer, dwBytesToRead, &done)
                                  : ReadTitle(pbBuffer, dwBytesToRead, &done);
 
   if (pdwBytesRead)

@@ -23,6 +23,9 @@
 // In title mode a single title is selected up front and exposed as an ordinary seekable
 // byte stream. This is what a disc without usable menus falls back to.
 //
+// A 3D disc image played frame packed is read as its 3D playlist, both views in one stream,
+// see CDSBlurayStereo.
+//
 // Either way the LAV Splitter demuxes the result downstream exactly as it would a file.
 //
 
@@ -43,6 +46,7 @@
 
 struct bluray;
 class CDSBlurayNavigator;
+class CDSBlurayStereo;
 
 //! Name this filter is registered and selected by, see FilterCoreFactory and
 //! mediasconfig.xml. Unlike every other source filter this one is given Kodi's own path
@@ -186,6 +190,9 @@ private:
    */
   HRESULT OpenTitle(const std::string& path);
 
+  //! Read a 3D playlist with both its views, for a disc image played frame packed
+  HRESULT OpenStereo(const std::string& kodiPath, uint32_t playlist);
+
   /*!
    * \brief Whether the playlist the disc is on is a programme worth taking away from it
    * \param navigator The running disc, which must be on the playlist being asked about
@@ -199,6 +206,7 @@ private:
 
   HRESULT ReadNavigation(PBYTE pbBuffer, DWORD dwBytesToRead, LPDWORD pdwBytesRead);
   HRESULT ReadTitle(PBYTE pbBuffer, DWORD dwBytesToRead, LPDWORD pdwBytesRead);
+  HRESULT ReadStereo(PBYTE pbBuffer, DWORD dwBytesToRead, LPDWORD pdwBytesRead);
 
   /*!
    * \brief Pull the next bytes from the disc into the history window
@@ -293,6 +301,8 @@ private:
   //! Where libbluray actually is. Reads are overwhelmingly sequential, so comparing
   //! against this avoids a seek per read.
   LONGLONG m_bdPosition{0};
+  //! Reads the 3D playlist in place of libbluray, see OpenStereo
+  std::unique_ptr<CDSBlurayStereo> m_stereo;
 
   // Throughput accounting, reset each time a summary is logged
   std::chrono::steady_clock::time_point m_statsSince{};

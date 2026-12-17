@@ -11,6 +11,8 @@
 #include "utils/Geometry.h"
 #include "windowing/Resolution.h"
 
+#include <string>
+
 class CFileItem;
 struct IBaseFilter;
 
@@ -30,13 +32,21 @@ public:
   static constexpr const char* VALUE = "framepacking";
 
   /*!
-   * \brief Points a 3D disc at its 3D playlist, where LAV's Blu-ray demuxer finds both views
+   * \brief Sends a 3D disc down the frame packing graph with its 3D playlist
+   *
+   * A disc folder is pointed at the playlist, where LAV's Blu-ray demuxer finds both views. A
+   * disc image stays as it is, and the Blu-ray source reads the playlist out of it, see
+   * StereoPlaylist.
    * \return false when the item is not a 3D disc or the display has no frame packing mode
    */
   static bool Prepare(CFileItem& item);
 
   //! Whether Prepare would take the item, asked before playback starts
   static bool WillFramePack(const CFileItem& item);
+
+  //! The 3D playlist Prepare chose for a disc image, which the Blu-ray source reads both views
+  //! of, see CDSBlurayStereo; -1 for any other path
+  static int StereoPlaylist(const std::string& kodiPath);
 
   //! Tells the decoder of the frame packing graph to pack its views
   static void SetDecoder(IBaseFilter* decoder);
