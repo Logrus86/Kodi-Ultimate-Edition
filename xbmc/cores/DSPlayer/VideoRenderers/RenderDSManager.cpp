@@ -825,7 +825,8 @@ void CRenderDSManager::DisplayChange(bool bExternalChange)
   bool bInterlaced = (dm.dmDisplayFlags & DM_INTERLACED) ? true : false;
   int iRefreshRate = dm.dmDisplayFrequency;
   float refreshRate;
-  if (iRefreshRate == 59 || iRefreshRate == 29 || iRefreshRate == 23)
+  // Read as CWinSystemWin32 reads the modes it lists, which this is looked up among
+  if ((iRefreshRate + 1) % 24 == 0 || (iRefreshRate + 1) % 30 == 0)
     refreshRate = static_cast<float>(iRefreshRate + 1) / 1.001f;
   else
     refreshRate = static_cast<float>(iRefreshRate);
