@@ -262,6 +262,7 @@ public:
 
   void UpdateProcessInfo(int index = CURRENT_STREAM);
   void SetAudioCodeDelayInfo(int index = CURRENT_STREAM);
+  void SavePosition();
   void RestoreWindowsHdr();
   void HandBackDisplay();
   void CloseGraphOnItsThread();

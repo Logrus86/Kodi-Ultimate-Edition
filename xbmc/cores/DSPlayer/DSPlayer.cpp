@@ -709,6 +709,20 @@ void CDSPlayer::CloseGraphOnItsThread()
     g_dsGraph->CloseFile();
 }
 
+void CDSPlayer::SavePosition()
+{
+  CFileItem fileItem(m_currentFileItem);
+
+  CBookmark bookmark;
+  bookmark.timeInSeconds = DS_TIME_TO_SEC(g_dsGraph->GetTime());
+  bookmark.totalTimeInSeconds = DS_TIME_TO_SEC(g_dsGraph->GetTotalTime());
+  bookmark.player = m_name;
+  bookmark.playerState = GetPlayerState();
+
+  m_outboundEvents->Submit([this, fileItem, bookmark]
+                           { m_callback.OnPlayerCloseFile(fileItem, bookmark); });
+}
+
 void CDSPlayer::RestoreWindowsHdr()
 {
   if (!m_restoreWindowsHdr)
@@ -744,6 +758,9 @@ bool CDSPlayer::CloseFile(bool reopen)
   // close is for, or the stop waits on a read that is waiting on a menu.
   CDSBlurayStream::StopFeedingTheGraph();
   CDSDvdStream::StopFeedingTheGraph();
+
+  // A disc navigating itself always starts from its menu, so a position in it is of no use
+  const bool savePosition = !m_keepDiscOpen && !IDSDiscNavigator::Playing();
 
   // A disc is kept open across graph rebuilds, so this is where it is really finished with,
   // unless the close is only there to make way for the programme the disc moved on to. The
@@ -786,6 +803,10 @@ bool CDSPlayer::CloseFile(bool reopen)
 
   // set the abort request so that other threads can finish up
   m_bEof = g_dsGraph->IsEof();
+
+  // Closing the graph clears the position
+  if (savePosition)
+    SavePosition();
 
   // Telling the application playback has ended sets its own teardown in motion, which runs
   // a second close alongside this one. When the close is only making way for the programme
@@ -1642,19 +1663,6 @@ void CDSPlayer::HandleMessages()
       }
       else if (pMsg->IsType(CDSMsg::PLAYER_STOP))
       {
-        //save state of file
-        CFileItem fileItem(m_currentFileItem);
-        CBookmark bookmark;
-
-
-          bookmark.totalTimeInSeconds = DS_TIME_TO_SEC(g_dsGraph->GetTotalTime());
-          bookmark.timeInSeconds = DS_TIME_TO_SEC(g_dsGraph->GetTime());
-        
-        bookmark.player = m_name;
-        bookmark.playerState = GetPlayerState();
-        m_outboundEvents->Submit([=]() {
-          m_callback.OnPlayerCloseFile(fileItem, bookmark);
-          });
         CDSMsgBool* speMsg = reinterpret_cast<CDSMsgBool*>(pMsg);
         g_dsGraph->Stop(speMsg->m_value);
       }
