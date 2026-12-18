@@ -10,6 +10,7 @@
 
 #include "ServiceBroker.h"
 #include "URL.h"
+#include "application/Application.h"
 #include "dialogs/GUIDialogBusy.h"
 #include "dialogs/GUIDialogProgress.h"
 #include "guilib/GUIComponent.h"
@@ -123,7 +124,8 @@ bool CScriptRunner::WaitOnScriptResult(int scriptId,
       CRunningScriptObserver scriptObs(scriptId, m_scriptDone);
 
       auto& wm = CServiceBroker::GetGUI()->GetWindowManager();
-      if (wm.IsModalDialogTopmost(WINDOW_DIALOG_PROGRESS))
+      // A closing progress dialog stops pumping the render loop once it becomes inactive.
+      if (wm.GetTopmostModalDialog(true) == WINDOW_DIALOG_PROGRESS)
       {
         auto progress = wm.GetWindow<CGUIDialogProgress>(WINDOW_DIALOG_PROGRESS);
         if (!progress->WaitOnEvent(m_scriptDone))
@@ -138,15 +140,19 @@ bool CScriptRunner::WaitOnScriptResult(int scriptId,
   else
   {
     // wait for the script to finish or be cancelled
-    while (!IsCancelled() && CScriptInvocationManager::GetInstance().IsRunning(scriptId) &&
-           !m_scriptDone.Wait(20ms))
+    while (!IsCancelled() && !g_application.IsStopping() &&
+           CScriptInvocationManager::GetInstance().IsRunning(scriptId) && !m_scriptDone.Wait(20ms))
       ;
 
     // give the script 30 seconds to exit before we attempt to stop it
     XbmcThreads::EndTime<> timer(30s);
-    while (!timer.IsTimePast() && CScriptInvocationManager::GetInstance().IsRunning(scriptId) &&
-           !m_scriptDone.Wait(20ms))
+    while (!timer.IsTimePast() && !g_application.IsStopping() &&
+           CScriptInvocationManager::GetInstance().IsRunning(scriptId) && !m_scriptDone.Wait(20ms))
       ;
+
+    // when Kodi quits the job manager waits for this thread, so stop the script now
+    if (g_application.IsStopping() && CScriptInvocationManager::GetInstance().IsRunning(scriptId))
+      cancelled = true;
   }
 
   if (cancelled || IsCancelled())

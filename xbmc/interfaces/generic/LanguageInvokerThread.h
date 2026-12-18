@@ -11,6 +11,7 @@
 #include "interfaces/generic/ILanguageInvoker.h"
 #include "threads/Thread.h"
 
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -24,15 +25,33 @@ public:
                          bool reuseable);
   ~CLanguageInvokerThread() override;
 
-  virtual InvokerState GetState() const;
+  InvokerState GetState() const override;
 
   const std::string& GetScript() const { return m_script; }
   std::shared_ptr<ILanguageInvoker> GetInvoker() const { return m_invoker; }
+  void SetReserved(bool reserved);
+  bool IsReserved() const
+  {
+    std::unique_lock<std::mutex> lck(m_mutex);
+    return m_reserved;
+  }
   bool Reuseable(const std::string& script) const
   {
-    return !m_bStop && m_reusable && GetState() == InvokerStateScriptDone && m_script == script;
+    std::unique_lock<std::mutex> lck(m_mutex);
+    return !m_bStop && !m_released && !m_releasePending && !m_restart && !m_reserved &&
+           m_reusable && GetState() == InvokerStateScriptDone && m_script == script;
   };
   virtual void Release();
+
+  /*!
+   * \brief Wait for the thread to end.
+   * \param timeout How long to wait at most.
+   * \return True if the thread is not running.
+   */
+  bool WaitForExit(std::chrono::milliseconds timeout)
+  {
+    return CThread::Join(timeout) || !CThread::IsRunning();
+  }
 
 protected:
   bool execute(const std::string &script, const std::vector<std::string> &arguments) override;
@@ -49,8 +68,11 @@ private:
   std::string m_script;
   std::vector<std::string> m_args;
 
-  std::mutex m_mutex;
+  mutable std::mutex m_mutex;
   std::condition_variable m_condition;
   bool m_restart = false;
+  bool m_released = false;
+  bool m_releasePending = false;
+  bool m_reserved = false;
   bool m_reusable = false;
 };

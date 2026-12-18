@@ -50,6 +50,7 @@
 #include "video/VideoInfoScanner.h"
 #include "video/VideoLibraryQueue.h"
 #include "video/dialogs/GUIDialogVideoInfo.h"
+#include "video/jobs/VideoLibraryRefreshingSourceJob.h"
 #include "view/GUIViewState.h"
 
 #include <utility>
@@ -76,10 +77,13 @@ using namespace KODI::MESSAGING;
 
 #define CONTROL_UPDATE_LIBRARY    20
 
+constexpr char PROPERTY_WATCHED_MODE[] = "watchedmode";
+
 CGUIWindowVideoNav::CGUIWindowVideoNav(void)
     : CGUIWindowVideoBase(WINDOW_VIDEO_NAV, "MyVideoNav.xml")
 {
   m_thumbLoader.SetObserver(this);
+  m_watchedMode = WatchedMode::ALL;
 }
 
 CGUIWindowVideoNav::~CGUIWindowVideoNav(void) = default;
@@ -213,19 +217,27 @@ bool CGUIWindowVideoNav::OnMessage(CGUIMessage& message)
       }
       else if (iControl == CONTROL_BTNSHOWMODE)
       {
-        CMediaSettings::GetInstance().CycleWatchedMode(m_vecItems->GetContent());
-        CServiceBroker::GetSettingsComponent()->GetSettings()->Save();
+        CMediaSettings::CycleWatchedMode(m_watchedMode);
+        if (m_persistWatchedMode)
+        {
+          CMediaSettings::GetInstance().SetWatchedMode(m_vecItems->GetContent(), m_watchedMode);
+          CServiceBroker::GetSettingsComponent()->GetSettings()->Save();
+        }
         OnFilterItems(GetProperty("filter").asString());
         UpdateButtons();
         return true;
       }
       else if (iControl == CONTROL_BTNSHOWALL)
       {
-        if (CMediaSettings::GetInstance().GetWatchedMode(m_vecItems->GetContent()) == WatchedModeAll)
-          CMediaSettings::GetInstance().SetWatchedMode(m_vecItems->GetContent(), WatchedModeUnwatched);
+        if (m_watchedMode == WatchedMode::ALL)
+          m_watchedMode = WatchedMode::UNWATCHED;
         else
-          CMediaSettings::GetInstance().SetWatchedMode(m_vecItems->GetContent(), WatchedModeAll);
-        CServiceBroker::GetSettingsComponent()->GetSettings()->Save();
+          m_watchedMode = WatchedMode::ALL;
+        if (m_persistWatchedMode)
+        {
+          CMediaSettings::GetInstance().SetWatchedMode(m_vecItems->GetContent(), m_watchedMode);
+          CServiceBroker::GetSettingsComponent()->GetSettings()->Save();
+        }
         OnFilterItems(GetProperty("filter").asString());
         UpdateButtons();
         return true;
@@ -390,7 +402,38 @@ bool CGUIWindowVideoNav::GetDirectory(const std::string &strDirectory, CFileItem
   bool bResult = CGUIWindowVideoBase::GetDirectory(strDirectory, items);
   if (bResult)
   {
-    if (VIDEO::IsVideoDb(items))
+    const bool isVideoDb = VIDEO::IsVideoDb(items);
+    // The content is already set for videodb paths, set content for the other paths.
+    if (!isVideoDb)
+    {
+      if (URIUtils::PathEquals(items.GetPath(), "special://videoplaylists/"))
+        items.SetContent("playlists");
+      else if (!items.IsVirtualDirectoryRoot())
+      { // load info from the database
+        std::string label;
+        if (items.GetLabel().empty() &&
+            m_rootDir.IsSource(items.GetPath(),
+                               CMediaSourceSettings::GetInstance().GetSources("video"), &label))
+          items.SetLabel(label);
+        if (!items.IsSourcesPath() && !items.IsLibraryFolder())
+          LoadVideoInfo(items, m_database);
+      }
+    }
+
+    m_persistWatchedMode = true;
+    if (const CVariant prop = items.GetProperty(PROPERTY_WATCHED_MODE); prop.isInteger())
+    {
+      if (const auto wm = CMediaSettings::ToWatchedMode(prop.asInteger()); wm.has_value())
+      {
+        m_watchedMode = wm.value();
+        m_persistWatchedMode = false;
+      }
+    }
+
+    if (m_persistWatchedMode)
+      m_watchedMode = CMediaSettings::GetInstance().GetWatchedMode(items.GetContent());
+
+    if (isVideoDb)
     {
       XFILE::CVideoDatabaseDirectory dir;
       CQueryParams params;
@@ -412,7 +455,7 @@ bool CGUIWindowVideoNav::GetDirectory(const std::string &strDirectory, CFileItem
                         (itemsSize == 2 && iFlatten == 1 &&                                                // flatten if one season + specials
                          (items[firstIndex]->GetVideoInfoTag()->m_iSeason == 0 || items[firstIndex + 1]->GetVideoInfoTag()->m_iSeason == 0));
 
-        if (iFlatten > 0 && !bFlatten && (WatchedMode)CMediaSettings::GetInstance().GetWatchedMode("tvshows") == WatchedModeUnwatched)
+        if (iFlatten > 0 && !bFlatten && m_watchedMode == WatchedMode::UNWATCHED)
         {
           int count = 0;
           for(int i = 0; i < items.Size(); i++)
@@ -511,16 +554,6 @@ bool CGUIWindowVideoNav::GetDirectory(const std::string &strDirectory, CFileItem
         }
       }
     }
-    else if (URIUtils::PathEquals(items.GetPath(), "special://videoplaylists/"))
-      items.SetContent("playlists");
-    else if (!items.IsVirtualDirectoryRoot())
-    { // load info from the database
-      std::string label;
-      if (items.GetLabel().empty() && m_rootDir.IsSource(items.GetPath(), CMediaSourceSettings::GetInstance().GetSources("video"), &label))
-        items.SetLabel(label);
-      if (!items.IsSourcesPath() && !items.IsLibraryFolder())
-        LoadVideoInfo(items, m_database);
-    }
 
     CVideoDbUrl videoUrl;
     if (videoUrl.FromString(items.GetPath()))
@@ -589,12 +622,10 @@ void CGUIWindowVideoNav::UpdateButtons()
 
   SET_CONTROL_LABEL(CONTROL_FILTER, strLabel);
 
-  int watchMode = CMediaSettings::GetInstance().GetWatchedMode(m_vecItems->GetContent());
-  SET_CONTROL_LABEL(
-      CONTROL_BTNSHOWMODE,
-      CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(16100 + watchMode));
+  SET_CONTROL_LABEL(CONTROL_BTNSHOWMODE,
+                    CMediaSettings::GetInstance().LocalizeWatchedMode(m_watchedMode));
 
-  SET_CONTROL_SELECTED(GetID(), CONTROL_BTNSHOWALL, watchMode != WatchedModeAll);
+  SET_CONTROL_SELECTED(GetID(), CONTROL_BTNSHOWALL, m_watchedMode != WatchedMode::ALL);
 
   SET_CONTROL_SELECTED(GetID(),CONTROL_BTNPARTYMODE, g_partyModeManager.IsEnabled());
 
@@ -771,6 +802,10 @@ void CGUIWindowVideoNav::GetContextButtons(int itemNumber, CContextButtons &butt
         {
           buttons.Add(CONTEXT_BUTTON_SET_CONTENT, 20442);
           buttons.Add(CONTEXT_BUTTON_SCAN, 13349);
+          if (CVideoLibraryQueue::GetInstance().IsRefreshingSource(item->GetPath()))
+            buttons.Add(CONTEXT_BUTTON_STOP_REFRESHING_CONTENT, 13364);
+          else
+            buttons.Add(CONTEXT_BUTTON_REFRESH_ALL_CONTENT, 13363);
         }
         else
           buttons.Add(CONTEXT_BUTTON_SET_CONTENT, 20333);
@@ -897,10 +932,17 @@ bool CGUIWindowVideoNav::OnContextButton(int itemNumber, CONTEXT_BUTTON button)
   {
   case CONTEXT_BUTTON_EDIT:
     {
-      const CONTEXT_BUTTON ret{
-          static_cast<CONTEXT_BUTTON>(CGUIDialogVideoInfo::ManageVideoItem(item))};
+      // the dialogs change the list item, which the loader thread writes
+      const CBackgroundInfoLoader::CItemHold itemHold{m_thumbLoader, item.get()};
+      const int ret{CGUIDialogVideoInfo::ManageVideoItem(item)};
 
-      if (ret != CONTEXT_BUTTON_CANCELLED)
+      // changed art of a movie only needs its own list item updated
+      if (ret == CONTEXT_BUTTON_SET_ART && item->HasVideoInfoTag() &&
+          UpdateMovieListItem(item->GetPath(), item->GetVideoInfoTag()->m_strFileNameAndPath, *item,
+                              false, nullptr))
+        return true;
+
+      if (ret >= 0)
       {
         Refresh(true);
         if (ret == CONTEXT_BUTTON_DELETE)
@@ -913,6 +955,7 @@ bool CGUIWindowVideoNav::OnContextButton(int itemNumber, CONTEXT_BUTTON button)
     }
     case CONTEXT_BUTTON_SET_ART:
     {
+      const CBackgroundInfoLoader::CItemHold itemHold{m_thumbLoader, item.get()};
       const bool result{
           CGUIDialogVideoInfo::ChooseAndManageVideoItemArtwork(m_vecItems->Get(itemNumber))};
       Refresh();
@@ -950,6 +993,19 @@ bool CGUIWindowVideoNav::OnContextButton(int itemNumber, CONTEXT_BUTTON button)
     }
   case CONTEXT_BUTTON_SCAN_TO_LIBRARY:
     CGUIDialogVideoInfo::ShowFor(*item);
+    return true;
+
+  case CONTEXT_BUTTON_REFRESH_ALL_CONTENT:
+    if (CVideoLibraryQueue::GetInstance().IsScanningLibrary())
+    {
+      HELPERS::ShowOKDialogText(CVariant{13363}, CVariant{14057});
+      return true;
+    }
+    CVideoLibraryQueue::GetInstance().AddJob(new CVideoLibraryRefreshingSourceJob(item->GetPath()));
+    return true;
+
+  case CONTEXT_BUTTON_STOP_REFRESHING_CONTENT:
+    CVideoLibraryQueue::GetInstance().StopRefreshingSource(item->GetPath());
     return true;
 
   default:
@@ -1087,19 +1143,17 @@ bool CGUIWindowVideoNav::ApplyWatchedFilter(CFileItemList &items)
       (PLAYLIST::IsSmartPlayList(items) || items.IsLibraryFolder()))
     node = NodeType::TITLE_TVSHOWS; // so that the check below works
 
-  int watchMode = CMediaSettings::GetInstance().GetWatchedMode(m_vecItems->GetContent());
-
   for (int i = 0; i < items.Size(); i++)
   {
     CFileItemPtr item = items.Get(i);
 
     if (item->HasVideoInfoTag() && (node == NodeType::TITLE_TVSHOWS || node == NodeType::SEASONS))
     {
-      if (watchMode == WatchedModeUnwatched)
+      if (m_watchedMode == WatchedMode::UNWATCHED)
         item->GetVideoInfoTag()->m_iEpisode = (int)item->GetProperty("unwatchedepisodes").asInteger();
-      if (watchMode == WatchedModeWatched)
+      if (m_watchedMode == WatchedMode::WATCHED)
         item->GetVideoInfoTag()->m_iEpisode = (int)item->GetProperty("watchedepisodes").asInteger();
-      if (watchMode == WatchedModeAll)
+      if (m_watchedMode == WatchedMode::ALL)
         item->GetVideoInfoTag()->m_iEpisode = (int)item->GetProperty("totalepisodes").asInteger();
       item->SetProperty("numepisodes", item->GetVideoInfoTag()->m_iEpisode);
       listchanged = true;
@@ -1107,9 +1161,11 @@ bool CGUIWindowVideoNav::ApplyWatchedFilter(CFileItemList &items)
 
     if (filterWatched)
     {
-      if(!item->IsParentFolder() && // Don't delete the go to parent folder
-         ((watchMode == WatchedModeWatched   && item->GetVideoInfoTag()->GetPlayCount() == 0) ||
-          (watchMode == WatchedModeUnwatched && item->GetVideoInfoTag()->GetPlayCount() > 0)))
+      if (!item->IsParentFolder() && // Don't delete the go to parent folder
+          ((m_watchedMode == WatchedMode::WATCHED &&
+            item->GetVideoInfoTag()->GetPlayCount() == 0) ||
+           (m_watchedMode == WatchedMode::UNWATCHED &&
+            item->GetVideoInfoTag()->GetPlayCount() > 0)))
       {
         items.Remove(i);
         i--;

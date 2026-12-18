@@ -24,6 +24,7 @@
 #include "utils/Archive.h"
 #include "utils/ArtUtils.h"
 #include "utils/Crc32.h"
+#include "utils/Digest.h"
 #include "utils/FileExtensionProvider.h"
 #include "utils/Random.h"
 #include "utils/RegExp.h"
@@ -39,6 +40,7 @@
 #include <vector>
 
 using namespace KODI;
+using KODI::UTILITY::CDigest;
 using namespace XFILE;
 
 CFileItemList::CFileItemList() : CFileItem("", true)
@@ -103,9 +105,9 @@ bool CFileItemList::Contains(const std::string& fileName) const
 
 void CFileItemList::Clear()
 {
-  std::unique_lock lock(m_lock);
-
   ClearItems();
+
+  std::unique_lock lock(m_lock);
   m_sortDescription.sortBy = SortBy::NONE;
   m_sortDescription.sortOrder = SortOrder::NONE;
   m_sortDescription.sortAttributes = SortAttributeNone;
@@ -118,12 +120,16 @@ void CFileItemList::Clear()
 
 void CFileItemList::ClearItems()
 {
-  std::unique_lock lock(m_lock);
+  decltype(m_items) items;
+  {
+    std::unique_lock lock(m_lock);
+    items.swap(m_items);
+    m_map.clear();
+  }
   // make sure we free the memory of the items (these are GUIControls which may have allocated resources)
+  // outside the lock, as freeing them needs the graphics context
   FreeMemory();
-  std::ranges::for_each(m_items, [](const auto& item) { item->FreeMemory(); });
-  m_items.clear();
-  m_map.clear();
+  std::ranges::for_each(items, [](const auto& item) { item->FreeMemory(); });
 }
 
 void CFileItemList::AddFastLookupItem(const CFileItemPtr& item)
@@ -232,17 +238,18 @@ void CFileItemList::Append(const CFileItemList& itemlist)
 
 void CFileItemList::Assign(const CFileItemList& itemlist, bool append)
 {
-  std::unique_lock lock(m_lock);
   if (!append)
     Clear();
 
+  std::unique_lock lock(m_lock);
   Append(itemlist);
 
-  //! @todo Is it intentional not to copy CFileItem properties, except path, label and property map?
+  //! @todo Is it intentional not to copy CFileItem properties, except path, label, art and property map?
   //! This is different from CFileItemList::Copy. Why?
   SetPath(itemlist.GetPath());
   SetLabel(itemlist.GetLabel());
   SetProperties(itemlist.GetProperties());
+  SetArt(itemlist.GetArt());
 
   //! @todo Is it intentional not to copy m_ignoreURLOptions, m_fastLookup, m_sortIgnoreFolders, m_content?
   //! This is (partly) different from CFileItemList::Copy. Why?
@@ -364,8 +371,11 @@ void CFileItemList::Sort(SortDescription sortDescription)
             sortDescription.sortBy == SortBy::MPAA || sortDescription.sortBy == SortBy::YEAR ||
             sortDescription.sortBy == SortBy::PLAYLIST_ORDER ||
             sortDescription.sortBy == SortBy::LAST_PLAYED ||
-            sortDescription.sortBy == SortBy::PLAYCOUNT ||
-            sortDescription.sortBy == SortBy::TIME) ||
+            sortDescription.sortBy == SortBy::PLAYCOUNT || sortDescription.sortBy == SortBy::TIME ||
+            sortDescription.sortBy == SortBy::TOP250 || sortDescription.sortBy == SortBy::VOTES ||
+            sortDescription.sortBy == SortBy::GENRE || sortDescription.sortBy == SortBy::COUNTRY ||
+            sortDescription.sortBy == SortBy::STUDIO || sortDescription.sortBy == SortBy::RANDOM ||
+            sortDescription.sortBy == SortBy::PATH) ||
            m_sortIgnoreFolders)
   {
     sortDescription.sortAttributes =
@@ -747,6 +757,7 @@ void CFileItemList::Stack()
           continue;
 
         bool fileFound{true};
+        std::string playPath;
         if (item->IsFolder())
         {
           // Look for media files in the folder
@@ -759,7 +770,7 @@ void CFileItemList::Stack()
 
           // Only expect one media file per folder (if >1 should be a file stack)
           if (items.GetFileCount() == 1)
-            ChangeFolderToFile(item, items[0]->GetPath());
+            playPath = items[0]->GetPath();
           else
           {
             CLog::LogF(LOGDEBUG,
@@ -773,11 +784,15 @@ void CFileItemList::Stack()
         if (fileFound)
         {
           // Add to stack vector
+          // Folder expressions capture no remainder, so folder parts group on their title alone
           stackCandidates.emplace_back(StackCandidate{.type = StackCandidateType::FOLDER_CANDIDATE,
                                                       .title = regExp.GetMatch(1),
                                                       .volume = regExp.GetMatch(2),
+                                                      .remainder = {},
                                                       .size = item->GetSize(),
-                                                      .index = i});
+                                                      .index = i,
+                                                      .playPath = playPath,
+                                                      .pattern = regExp.GetPattern()});
           break;
         }
       }
@@ -802,8 +817,11 @@ void CFileItemList::Stack()
         stackCandidates.emplace_back(StackCandidate{.type = StackCandidateType::FILE_CANDIDATE,
                                                     .title = regExp.GetMatch(1),
                                                     .volume = regExp.GetMatch(2),
+                                                    .remainder = regExp.GetMatch(3),
                                                     .size = item->GetSize(),
-                                                    .index = i});
+                                                    .index = i,
+                                                    .playPath = {},
+                                                    .pattern = regExp.GetPattern()});
         break;
       }
     }
@@ -817,23 +835,43 @@ void CFileItemList::Stack()
   std::ranges::sort(stackCandidates);
 
   // Count stack candidates
+  // Parts of the same stack should differ only in their volume
   std::map<CountedStackCandidate, int> countedCandidates;
   for (const auto& s : stackCandidates)
-    ++countedCandidates[{s.type, s.title}];
+    ++countedCandidates[{s.type, s.title, s.remainder}];
 
   // Find stacks
   std::vector<int> deleteItems;
   for (const auto& [candidate, count] :
        countedCandidates | std::views::filter([](const auto& c) { return c.second > 1; }))
   {
-    // Find all items in this stack
+    // Find all the parts of this stack (sorted by volume)
+    std::vector<StackCandidate> parts;
+    std::ranges::copy(stackCandidates | std::views::filter(
+                                            [type = candidate.type, title = candidate.title,
+                                             remainder = candidate.remainder](const auto& item) {
+                                              return item.type == type && item.title == title &&
+                                                     item.remainder == remainder;
+                                            }),
+                      std::back_inserter(parts));
+
+    // Every part of a stack should be a different volume
+    if (std::ranges::adjacent_find(parts, {}, &StackCandidate::volume) != parts.end())
+    {
+      CLog::LogF(LOGDEBUG,
+                 "Skipping stack '{}' - {} parts found, but not all of a different volume",
+                 candidate.title, parts.size());
+      continue;
+    }
+
     std::vector<int> stack;
     int64_t size{0};
-    for (const auto& stackItem :
-         stackCandidates |
-             std::views::filter([type = candidate.type, title = candidate.title](const auto& item)
-                                { return item.type == type && item.title == title; }))
+    for (const auto& stackItem : parts)
     {
+      // Now the stack is known to have more than one part
+      if (!stackItem.playPath.empty())
+        ChangeFolderToFile(Get(stackItem.index), stackItem.playPath);
+
       stack.emplace_back(stackItem.index);
       size += stackItem.size;
       if (stack.size() > 1)
@@ -847,6 +885,9 @@ void CFileItemList::Stack()
                                     ? baseItem->GetPath()
                                     : CStackDirectory::ConstructStackPath(*this, stack)};
 
+    CLog::LogF(LOGDEBUG, "Stacked {} parts into '{}' (stack expression '{}')", stack.size(),
+               CURL::GetRedacted(stackPath), parts[0].pattern);
+
     // First item in stack becomes the stack
     std::string stackName{candidate.title};
     if (!CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
@@ -857,6 +898,22 @@ void CFileItemList::Stack()
     baseItem->SetPath(stackPath);
     baseItem->SetLabel(stackName);
     baseItem->SetSize(size);
+
+    // Record a digest of every part so that a change to any part is recognised in the scraper
+    CDigest partsDigest{CDigest::Type::MD5};
+    for (const int i : stack)
+    {
+      const auto& part{Get(i)};
+      partsDigest.Update(part->GetPath());
+
+      const int64_t partSize{part->GetSize()};
+      partsDigest.Update(&partSize, sizeof(partSize));
+
+      time_t partTime{0};
+      part->GetDateTime().GetAsTime(partTime);
+      partsDigest.Update(&partTime, sizeof(partTime));
+    }
+    baseItem->SetProperty(PROPERTY_STACK_DIGEST, partsDigest.Finalize());
   }
 
   // Delete unneeded items
@@ -988,7 +1045,7 @@ void CFileItemList::Swap(unsigned int item1, unsigned int item2)
     std::swap(m_items[item1], m_items[item2]);
 }
 
-bool CFileItemList::UpdateItem(const CFileItem* item)
+bool CFileItemList::UpdateItem(const CFileItem* item, bool replaceLabels /* = true */)
 {
   if (!item)
     return false;
@@ -997,7 +1054,7 @@ bool CFileItemList::UpdateItem(const CFileItem* item)
   const auto it =
       std::ranges::find_if(m_items, [&item](const auto& pItem) { return pItem->IsSamePath(item); });
   if (it != m_items.end())
-    (*it)->UpdateInfo(*item);
+    (*it)->UpdateInfo(*item, replaceLabels);
 
   return it != m_items.end();
 }
@@ -1018,6 +1075,8 @@ void CFileItemList::AddSortMethod(SortBy sortBy,
   SortDescription sorting;
   sorting.sortBy = sortBy;
   sorting.sortAttributes = sortAttributes;
+  // Left to the view, which sorts e.g. by date descending by default
+  sorting.sortOrder = SortOrder::NONE;
 
   AddSortMethod(sorting, buttonLabel, labelMasks);
 }

@@ -86,12 +86,13 @@
 #include "storage/MediaManager.h"
 #include "utils/Digest.h"
 #include "utils/FileExtensionProvider.h"
-#include "utils/LangCodeExpander.h"
 #include "utils/RegExp.h"
 #include "utils/StringUtils.h"
 #include "video/FilenameAttributes.h"
 #include "video/VideoDatabase.h"
 #include "video/VideoFileItemClassify.h"
+#include "video/VideoInfoTag.h"
+#include "video/VideoManagerTypes.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
 
@@ -101,16 +102,20 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <iomanip>
 #include <memory>
+#include <optional>
 #include <random>
 #include <ranges>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <fstrcmp.h>
@@ -703,8 +708,8 @@ void CUtil::GetDVDDriveIcon(const std::string& strPath, std::string& strIcon)
   if ( URIUtils::IsISO9660(strPath) )
   {
 #ifdef HAS_OPTICAL_DRIVE
-    CCdInfo* pInfo = CServiceBroker::GetMediaManager().GetCdInfo();
-    if ( pInfo != NULL && pInfo->IsVideoCd( 1 ) )
+    const std::shared_ptr<CCdInfo> pInfo{CServiceBroker::GetMediaManager().GetCdInfo()};
+    if (pInfo && pInfo->IsVideoCd(1))
     {
       strIcon = "DefaultVCD.png";
       return ;
@@ -1395,7 +1400,7 @@ void CUtil::DeleteVideoDatabaseDirectoryCache()
 
 void CUtil::DeleteDirectoryCache(const std::string &prefix)
 {
-  std::string searchPath = "special://temp/";
+  std::string searchPath = "special://temp/archive_cache/";
   CFileItemList items;
   if (!XFILE::CDirectory::GetDirectory(searchPath, items, ".fi", DIR_FLAG_NO_FILE_DIRS))
     return;
@@ -2054,6 +2059,9 @@ int CUtil::ScanArchiveForAssociatedItems(const std::string& strArchivePath,
     if (std::ranges::any_of(item_exts, [&](std::string_view ext)
                             { return StringUtils::EqualsNoCase(extension, ext); }))
     {
+      // skip duplicates, as an archive is scanned once for each name matched
+      if (std::ranges::find(associatedFiles, path) != associatedFiles.end())
+        continue;
       CLog::Log(LOGINFO, "{}: found associated file {}", __FUNCTION__, CURL::GetRedacted(path));
       associatedFiles.push_back(path);
       ++nItemsAdded;
@@ -2063,13 +2071,161 @@ int CUtil::ScanArchiveForAssociatedItems(const std::string& strArchivePath,
   return nItemsAdded;
 }
 
-void CUtil::ScanForExternalSubtitles(const std::string& strMovie, std::vector<std::string>& vecSubtitles)
+namespace
+{
+//! An episode's own name (S01E01), if the info is an episode's
+std::string GetEpisodeName(const CVideoInfoTag* tag)
+{
+  if (!tag || tag->m_iSeason < 0 || tag->m_iEpisode < 0)
+    return {};
+  return StringUtils::Format("S{:02}E{:02}", tag->m_iSeason, tag->m_iEpisode);
+}
+
+//! The season and episode a name starts with (S01E02), if it does
+std::optional<std::pair<int, int>> GetEpisodeOfName(std::string_view name)
+{
+  int season{-1};
+  int episode{-1};
+  const char* const end{name.data() + name.size()};
+  if (name.empty() || (name[0] != 'S' && name[0] != 's'))
+    return {};
+  const auto [seasonEnd, seasonError] = std::from_chars(name.data() + 1, end, season);
+  if (seasonError != std::errc{} || seasonEnd == end || (*seasonEnd != 'E' && *seasonEnd != 'e'))
+    return {};
+  if (std::from_chars(seasonEnd + 1, end, episode).ec != std::errc{})
+    return {};
+  return std::pair{season, episode};
+}
+
+//! The name of the disc file a version's or episode's files are named after (index, VIDEO_TS,
+//! M3GAN for M3GAN.iso), or of the video file
+std::string GetDiscName(const std::string& videoPath)
+{
+  std::string disc{URIUtils::GetFileName(
+      URIUtils::IsBlurayPath(videoPath) ? URIUtils::GetDiscFile(videoPath) : videoPath)};
+  URIUtils::RemoveExtension(disc);
+  return disc;
+}
+
+//! Whether a file found for a disc's extra is named for its playlist, as its art is (index-00805,
+//! 00805, M3GAN-00805), or is in an archive so named
+bool IsDiscExtrasOwnFile(const std::string& file,
+                         const std::string& videoName,
+                         const std::string& videoPath,
+                         const CVideoInfoTag* tag)
+{
+  if (URIUtils::IsInArchive(file) &&
+      IsDiscExtrasOwnFile(CURL(file).GetHostName(), videoName, videoPath, tag))
+    return true;
+
+  std::vector<std::string> ownNames{CUtil::GetVersionFileNames(videoPath, tag)};
+  ownNames.emplace_back(
+      StringUtils::Format("{}-{:05}", videoName, URIUtils::GetBlurayPlaylistFromPath(videoPath)));
+  const std::string name{URIUtils::GetFileName(file)};
+  return std::ranges::any_of(ownNames, [&name](const std::string& own)
+                             { return StringUtils::StartsWithNoCase(name, own); });
+}
+} // namespace
+
+std::vector<std::string> CUtil::GetVersionFileNames(const std::string& videoPath,
+                                                    const CVideoInfoTag* tag /* = nullptr */)
+{
+  const int playlist{URIUtils::GetBlurayPlaylistFromPath(videoPath)};
+  const std::string episode{GetEpisodeName(tag)};
+  if (playlist < 0 && episode.empty())
+    return {};
+
+  const std::string disc{GetDiscName(videoPath)};
+  // Several ISOs or video files can share a folder, so only a folder rip's are named by the
+  // episode or playlist alone too
+  const bool discFolder{URIUtils::IsOpticalMediaFile(
+      URIUtils::IsBlurayPath(videoPath) ? URIUtils::GetDiscFile(videoPath) : videoPath)};
+  std::vector<std::string> names;
+  for (const std::string& own :
+       {episode, playlist > -1 ? StringUtils::Format("{:05}", playlist) : std::string{}})
+  {
+    if (own.empty())
+      continue;
+    names.emplace_back(disc + "-" + own);
+    if (discFolder)
+      names.emplace_back(own);
+  }
+  return names;
+}
+
+bool CUtil::IsAnotherVersionsFile(const std::string& file,
+                                  const std::string& videoName,
+                                  const std::string& videoPath,
+                                  const CVideoInfoTag* tag /* = nullptr */)
+{
+  const int playlist{URIUtils::GetBlurayPlaylistFromPath(videoPath)};
+  const bool episode{!GetEpisodeName(tag).empty()};
+  if (playlist < 0 && !episode)
+    return false;
+
+  // What is in another version's or episode's archive is its, whatever its own name
+  if (URIUtils::IsInArchive(file) &&
+      IsAnotherVersionsFile(CURL(file).GetHostName(), videoName, videoPath, tag))
+    return true;
+
+  const std::string version{playlist > -1 ? StringUtils::Format("{:05}", playlist) : ""};
+  const std::string name{URIUtils::GetFileName(file)};
+  for (const std::string& prefix : {videoName + "-", GetDiscName(videoPath) + "-", std::string{}})
+  {
+    if (!StringUtils::StartsWithNoCase(name, prefix))
+      continue;
+    // A file named after the video is the video's own, not a bare playlist's (10000 BC.eng.srt),
+    // unless the video's name is only the start of an episode's (S02 of S02E02)
+    if (prefix.empty() && StringUtils::StartsWithNoCase(name, videoName) &&
+        (!episode || GetEpisodeOfName(name) == GetEpisodeOfName(videoName)))
+      return false;
+    // A playlist number is five digits, as its file name is
+    const std::string_view rest{std::string_view{name}.substr(prefix.size())};
+    if (!version.empty() && rest.size() > 5 &&
+        std::all_of(rest.begin(), rest.begin() + 5, StringUtils::isasciidigit) &&
+        !StringUtils::isasciidigit(rest[5]))
+      return !rest.starts_with(version);
+    if (const auto other{GetEpisodeOfName(rest)}; episode && other)
+      return *other != std::pair{tag->m_iSeason, tag->m_iEpisode};
+  }
+  return false;
+}
+
+bool CUtil::IsDiscPlaylistExtra(const std::string& videoPath, const CVideoInfoTag* tag)
+{
+  if (!tag || tag->GetAssetInfo().GetType() != VideoAssetType::EXTRA || tag->m_iFileId <= 0 ||
+      URIUtils::GetBlurayPlaylistFromPath(videoPath) < 0)
+    return false;
+
+  // A whole disc played from one of its playlists has the playlist's path in its tag, but the
+  // library still holds the disc under the same file id
+  CVideoDatabase db;
+  CVideoInfoTag stored;
+  return db.Open() && db.GetFileInfo("", stored, tag->m_iFileId) &&
+         URIUtils::IsBlurayPath(stored.m_strFileNameAndPath);
+}
+
+void CUtil::ScanForExternalSubtitles(const std::string& strMovie,
+                                     std::vector<std::string>& vecSubtitles,
+                                     const CVideoInfoTag* tag /* = nullptr */)
 {
   auto start = std::chrono::steady_clock::now();
 
   CFileItem item(strMovie, false);
-  if ((NETWORK::IsInternetStream(item) && !URIUtils::IsOnLAN(item.GetDynPath())) ||
-      PLAYLIST::IsPlayList(item) || item.IsPVR() || !VIDEO::IsVideo(item))
+  // A local .strm is the anchor we want to scan around, not the playlist/stream we want to reject.
+  const bool isStrmAnchor = item.IsStrm() && !item.IsPlugin();
+  const bool isInternetStream = NETWORK::IsInternetStream(item);
+  const bool isOnLAN = URIUtils::IsOnLAN(item.GetDynPath());
+  const bool isPlayList = PLAYLIST::IsPlayList(item);
+  const bool isVideo = VIDEO::IsVideo(item);
+  const bool isPvr = item.IsPVR();
+  CLog::Log(LOGDEBUG,
+            "STRM-SUBS scan anchor path='{}' dyn='{}' isStrm={} isPlaylist={} isVideo={} "
+            "isInternetStream={} isOnLAN={} isPvr={}",
+            CURL::GetRedacted(item.GetPath()), CURL::GetRedacted(item.GetDynPath()), isStrmAnchor,
+            isPlayList, isVideo, isInternetStream, isOnLAN, isPvr);
+  if ((isInternetStream && !isOnLAN) || (!isStrmAnchor && isPlayList) || isPvr ||
+      (!isStrmAnchor && !isVideo))
     return;
 
   CLog::Log(LOGDEBUG, "{}: Searching for subtitles...", __FUNCTION__);
@@ -2083,6 +2239,13 @@ void CUtil::ScanForExternalSubtitles(const std::string& strMovie, std::vector<st
   const std::vector<std::string> common_sub_dirs = { "subs", "subtitles", "vobsubs", "sub", "vobsub", "subtitle" };
   const std::string subtitleExtensions = CServiceBroker::GetFileExtensionProvider().GetSubtitleExtensions();
   GetItemsToScan(strBasePath, subtitleExtensions, common_sub_dirs, items);
+
+  // A version (playlist) of a bluray has subtitles of its own beside the disc, and only there, as
+  // another folder could be shared by many discs
+  const std::vector<std::string> versionNames{GetVersionFileNames(strMovie, tag)};
+  CFileItemList discItems;
+  if (!versionNames.empty())
+    discItems.Append(items);
 
   const std::string customPath = CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(CSettings::SETTING_SUBTITLES_CUSTOMPATH);
 
@@ -2098,8 +2261,8 @@ void CUtil::ScanForExternalSubtitles(const std::string& strMovie, std::vector<st
       CLog::Log(LOGINFO, "CUtil::CacheSubtitles: disabling alternate subtitle directory for this session, it's nonexistent");
       CMediaSettings::GetInstance().SetAdditionalSubtitleDirectoryChecked(-1); // disabled
     }
-
-    CMediaSettings::GetInstance().SetAdditionalSubtitleDirectoryChecked(1);
+    else
+      CMediaSettings::GetInstance().SetAdditionalSubtitleDirectoryChecked(1);
   }
 
   std::vector<std::string> strLookInPaths;
@@ -2127,6 +2290,16 @@ void CUtil::ScanForExternalSubtitles(const std::string& strMovie, std::vector<st
   std::erase_if(subtitleExts, [&](const std::string& ext) { return archiveSet.contains(ext); });
 
   ScanPathsForAssociatedItems(strSubtitle, items, subtitleExts, vecSubtitles);
+  for (const std::string& name : versionNames)
+    ScanPathsForAssociatedItems(name, discItems, subtitleExts, vecSubtitles);
+
+  std::erase_if(vecSubtitles, [&strSubtitle, &strMovie, tag](const std::string& subtitle)
+                { return IsAnotherVersionsFile(subtitle, strSubtitle, strMovie, tag); });
+
+  // An extra on a disc it shares has only those named for it: the others there are another video's
+  if (IsDiscPlaylistExtra(strMovie, tag))
+    std::erase_if(vecSubtitles, [&strSubtitle, &strMovie, tag](const std::string& subtitle)
+                  { return !IsDiscExtrasOwnFile(subtitle, strSubtitle, strMovie, tag); });
 
   size_t iSize = vecSubtitles.size();
   for (size_t i = 0; i < iSize; i++)
@@ -2162,7 +2335,53 @@ void CUtil::ScanForExternalSubtitles(const std::string& strMovie, std::vector<st
   CLog::Log(LOGDEBUG, "{}: END (total time: {} ms)", __FUNCTION__, duration.count());
 }
 
-ExternalStreamInfo CUtil::GetExternalStreamDetailsFromFilename(const std::string& videoPath, const std::string& associatedFile)
+namespace
+{
+//! Matched case-insensitively against filename tokens
+constexpr auto EXTERNAL_STREAM_FLAG_WORDS = std::array{
+    std::pair{std::string_view{"none"}, StreamFlags::FLAG_NONE},
+    std::pair{std::string_view{"default"}, StreamFlags::FLAG_DEFAULT},
+    std::pair{std::string_view{"forced"}, StreamFlags::FLAG_FORCED},
+    std::pair{std::string_view{"original"}, StreamFlags::FLAG_ORIGINAL},
+    std::pair{std::string_view{"impaired"}, StreamFlags::FLAG_HEARING_IMPAIRED},
+};
+
+/*!
+ * \brief The stream flag a filename token states.
+ * \note FLAG_NONE is one of the words rather than an absence of one, so that a filename
+ *       saying "none" has stated a flag rather than part of the stream's name.
+ * \param[in] token One token of the filename.
+ * \return The flag, or nullopt where the token states none.
+ */
+std::optional<StreamFlags> ExternalStreamFlagFromToken(std::string_view token)
+{
+  const auto it = std::ranges::find_if(EXTERNAL_STREAM_FLAG_WORDS, [&token](const auto& word)
+                                       { return StringUtils::EqualsNoCase(token, word.first); });
+  if (it == EXTERNAL_STREAM_FLAG_WORDS.end())
+    return std::nullopt;
+
+  return it->second;
+}
+
+/*!
+ * \brief The language a filename token states.
+ * \param[in] token One token of the filename.
+ * \return The language, or nullopt where the token states none.
+ */
+std::optional<KODI::UTILS::CLanguageTag> ExternalStreamLanguageFromToken(const std::string& token)
+{
+  // _ stands in for the BCP 47 subtag separator, since - separates the filename's own tokens
+  std::string langCode{token};
+  std::ranges::replace(langCode, '_', '-');
+
+  return KODI::UTILS::CLanguageTag::TryParse(langCode);
+}
+} // namespace
+
+ExternalStreamInfo CUtil::GetExternalStreamDetailsFromFilename(
+    const std::string& videoPath,
+    const std::string& associatedFile,
+    const CVideoInfoTag* tag /* = nullptr */)
 {
   ExternalStreamInfo info;
 
@@ -2171,6 +2390,16 @@ ExternalStreamInfo CUtil::GetExternalStreamDetailsFromFilename(const std::string
 
   std::string toParse = URIUtils::GetFileName(associatedFile);
   URIUtils::RemoveExtension(toParse);
+
+  // A version's or episode's own is named as its art is (index-00800, M3GAN-00800,
+  // index-S01E01, S01E01), which is left out as the video's name is
+  for (const std::string& own : GetVersionFileNames(videoPath, tag))
+  {
+    if (StringUtils::StartsWithNoCase(toParse, own) &&
+        (own.size() > videoBaseName.size() ||
+         !StringUtils::StartsWithNoCase(toParse, videoBaseName)))
+      videoBaseName = own;
+  }
 
   // we check left part - if it's same as video base name - strip it
   if (StringUtils::StartsWithNoCase(toParse, videoBaseName))
@@ -2194,46 +2423,23 @@ ExternalStreamInfo CUtil::GetExternalStreamDetailsFromFilename(const std::string
     std::vector<std::string> tokens;
     StringUtils::Tokenize(inputString, tokens, delimiters);
 
+    // The tokens are read from the end of the filename towards the front, so of several languages
+    // the one nearest the extension is the stream's and the rest belong to its name
     for (auto it = tokens.rbegin(); it != tokens.rend(); ++it)
     {
-      // try to recognize a flag
-      std::string flag_tmp(*it);
-      StringUtils::ToLower(flag_tmp);
-      if (!flag_tmp.compare("none"))
+      if (const auto flag = ExternalStreamFlagFromToken(*it); flag.has_value())
       {
-        info.flag |= StreamFlags::FLAG_NONE;
-        continue;
-      }
-      else if (!flag_tmp.compare("default"))
-      {
-        info.flag |= StreamFlags::FLAG_DEFAULT;
-        continue;
-      }
-      else if (!flag_tmp.compare("forced"))
-      {
-        info.flag |= StreamFlags::FLAG_FORCED;
-        continue;
-      }
-      else if (!flag_tmp.compare("original"))
-      {
-        info.flag |= StreamFlags::FLAG_ORIGINAL;
-        continue;
-      }
-      else if (!flag_tmp.compare("impaired"))
-      {
-        info.flag |= StreamFlags::FLAG_HEARING_IMPAIRED;
+        info.flag |= *flag;
         continue;
       }
 
-      if (info.language.empty())
+      if (info.language.IsEmpty())
       {
-        // try to recognize language
-        std::string langCode = *it;
-        // _ is used in BCP47 tags as subtag separator instead of - since - is a token separator.
-        // Convert back to - separator to parse.
-        std::ranges::replace(langCode, '_', '-');
-        if (g_LangCodeExpander.ConvertToBcp47(langCode, info.language))
+        if (const auto tag = ExternalStreamLanguageFromToken(*it); tag.has_value())
+        {
+          info.language = *tag;
           continue;
+        }
       }
 
       name = (*it) + " " + name;
@@ -2247,7 +2453,7 @@ ExternalStreamInfo CUtil::GetExternalStreamDetailsFromFilename(const std::string
     info.flag = StreamFlags::FLAG_NONE;
 
   CLog::Log(LOGDEBUG, "{} - Language = '{}' / Name = '{}' / Flag = '{}' from {}", __FUNCTION__,
-            info.language, info.name, info.flag, CURL::GetRedacted(associatedFile));
+            info.language.AsBcp47(), info.name, info.flag, CURL::GetRedacted(associatedFile));
 
   return info;
 }
@@ -2368,12 +2574,17 @@ std::string CUtil::GetVobSubIdxFromSub(const std::string& vobSub)
   return std::string();
 }
 
-void CUtil::ScanForExternalAudio(const std::string& videoPath, std::vector<std::string>& vecAudio)
+void CUtil::ScanForExternalAudio(const std::string& videoPath,
+                                 std::vector<std::string>& vecAudio,
+                                 const CVideoInfoTag* tag /* = nullptr */)
 {
   CFileItem item(videoPath, false);
   if (NETWORK::IsInternetStream(item) || PLAYLIST::IsPlayList(item) || item.IsLiveTV() ||
       item.IsPVR() || !VIDEO::IsVideo(item))
     return;
+
+  // What the caller passes in, such as the video itself ahead of its audio, is kept as it is
+  const auto passedIn{static_cast<std::ptrdiff_t>(vecAudio.size())};
 
   std::string strBasePath;
   std::string strAudio;
@@ -2388,17 +2599,38 @@ void CUtil::ScanForExternalAudio(const std::string& videoPath, std::vector<std::
 
   CVideoDatabase database;
   database.Open();
-  bool useAllExternalAudio = database.GetUseAllExternalAudioForVideo(videoPath);
+  // The setting is a source's, found by the start of the video's path, which for a disc is its file
+  bool useAllExternalAudio = database.GetUseAllExternalAudioForVideo(
+      URIUtils::IsBlurayPath(videoPath) ? URIUtils::GetDiscFile(videoPath) : videoPath);
 
   if (useAllExternalAudio)
   {
     for (const auto& audioItem : items.GetList())
     {
-      vecAudio.push_back(audioItem.get()->GetPath());
+      // The folders listed with the audio, such as a disc's BDMV, are not tracks
+      if (!audioItem->IsFolder())
+        vecAudio.push_back(audioItem.get()->GetPath());
     }
   }
   else
+  {
     ScanPathsForAssociatedItems(strAudio, items, exts, vecAudio);
+    // A version (playlist) of a bluray folder rip has audio of its own beside BDMV
+    for (const std::string& name : GetVersionFileNames(videoPath, tag))
+      ScanPathsForAssociatedItems(name, items, exts, vecAudio);
+  }
+
+  // Another version's is left out. An extra on a disc it shares has only that named for it, even
+  // where all the audio beside a video is used: the rest there is another video's.
+  const bool discExtra{IsDiscPlaylistExtra(videoPath, tag)};
+  vecAudio.erase(std::remove_if(vecAudio.begin() + passedIn, vecAudio.end(),
+                                [&strAudio, &videoPath, tag, discExtra](const std::string& audio)
+                                {
+                                  return IsAnotherVersionsFile(audio, strAudio, videoPath, tag) ||
+                                         (discExtra &&
+                                          !IsDiscExtrasOwnFile(audio, strAudio, videoPath, tag));
+                                }),
+                 vecAudio.end());
 }
 
 bool CUtil::CanBindPrivileged()
@@ -2492,13 +2724,19 @@ std::string CUtil::GetHexString(const std::span<const uint8_t>& buf, int count)
 
 bool CUtil::UseDynPathForAddOrUpdate(const CFileItem& item)
 {
-  if (item.IsStack() ||
-      (URIUtils::IsBlurayPath(item.GetDynPath()) &&
-       (item.GetVideoContentType() == VideoDbContentType::MOVIES ||
-        item.GetVideoContentType() == VideoDbContentType::EPISODES ||
-        item.GetVideoContentType() == VideoDbContentType::UNKNOWN /* Removable bluray */)))
-  {
+  if (item.IsStack())
     return true;
+
+  if (URIUtils::IsBlurayPath(item.GetDynPath()))
+  {
+    // A disc image played from outside the library keeps its state against the image, as the
+    // image is what is looked up when it is played or listed again
+    const VideoDbContentType type{item.GetVideoContentType()};
+    const bool isLibraryItem{item.HasVideoInfoTag() && item.GetVideoInfoTag()->m_iDbId >= 0};
+    if (((type == VideoDbContentType::MOVIES || type == VideoDbContentType::EPISODES) &&
+         isLibraryItem) ||
+        type == VideoDbContentType::UNKNOWN /* Removable bluray */)
+      return true;
   }
 
   return URIUtils::IsArchive(CURL(item.GetDynPath()));

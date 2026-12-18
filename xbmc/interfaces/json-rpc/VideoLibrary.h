@@ -10,10 +10,12 @@
 
 #include "FileItemHandler.h"
 #include "JSONRPC.h"
+#include "XBDateTime.h"
 #include "utils/Artwork.h"
 #include "utils/DatabaseUtils.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -70,6 +72,11 @@ namespace JSONRPC
     static JSONRPC_STATUS RemoveMusicVideo(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result);
 
     static JSONRPC_STATUS Scan(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result);
+    static JSONRPC_STATUS SetSourceContent(const std::string& method,
+                                           ITransportLayer* transport,
+                                           IClient* client,
+                                           const CVariant& parameterObject,
+                                           CVariant& result);
     static JSONRPC_STATUS Export(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result);
     static JSONRPC_STATUS Clean(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant &parameterObject, CVariant &result);
 
@@ -85,6 +92,21 @@ namespace JSONRPC
     * \return the mask value for the requested properties
     */
     static int GetDetailsFromJsonParameters(const CVariant& parameterObject);
+
+  protected:
+    struct PlaybackUpdate
+    {
+      int playCount;
+      CDateTime lastPlayed;
+    };
+
+    /*! \brief The playback state a show-level update leaves one of its episodes with.
+       \return what to store, or nothing when the episode is left as it is
+      */
+    static std::optional<PlaybackUpdate> EpisodePlaybackUpdate(const CVideoInfoTag& show,
+                                                               bool updatePlaycount,
+                                                               bool updateLastplayed,
+                                                               const CVideoInfoTag& episode);
 
   private:
     static int RequiresAdditionalDetails(const MediaType& mediaType, const CVariant &parameterObject);

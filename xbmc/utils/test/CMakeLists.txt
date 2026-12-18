@@ -3,29 +3,36 @@ set(SOURCES TestAlarmClock.cpp
             TestArchive.cpp
             TestArtUtils.cpp
             TestBase64.cpp
+            TestBitstreamConverter.cpp
             TestBitstreamStats.cpp
             TestCharsetConverter.cpp
             TestCPUInfo.cpp
             TestComponentContainer.cpp
+            TestContentUtils.cpp
             TestCrc32.cpp
             TestDatabaseUtils.cpp
             TestDigest.cpp
+            TestDolbyVisionRpu.cpp
             TestEndianSwap.cpp
             TestExecString.cpp
+            TestFileExtensionProvider.cpp
             TestFileOperationJob.cpp
             TestFileUtils.cpp
             TestGlobalsHandling.cpp
             TestGPUInfo.cpp
+            TestHevcSei.cpp
             TestHTMLUtil.cpp
             TestHttpHeader.cpp
             TestHttpParser.cpp
             TestHttpRangeUtils.cpp
             TestHttpResponse.cpp
             TestJobManager.cpp
+            TestJobQueue.cpp
             TestJSONVariantParser.cpp
             TestJSONVariantWriter.cpp
             TestLabelFormatter.cpp
             TestLangCodeExpander.cpp
+            TestLanguageTag.cpp
             TestLocale.cpp
             Testlog.cpp
             TestMap.cpp

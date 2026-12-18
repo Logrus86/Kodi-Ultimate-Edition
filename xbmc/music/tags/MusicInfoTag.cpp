@@ -433,7 +433,7 @@ void CMusicInfoTag::SetGenre(const std::vector<std::string>& genres, bool bTrim 
 {
   m_genre = genres;
   if (bTrim)
-    for (auto genre : m_genre)
+    for (std::string& genre : m_genre)
       StringUtils::Trim(genre);
 }
 
@@ -991,6 +991,7 @@ void CMusicInfoTag::Serialize(CVariant& value) const
   value["samplerate"] = m_samplerate;
   value["channels"] = m_channels;
   value["songvideourl"] = m_songVideoURL;
+  value["stationname"] = m_stationName;
 }
 
 void CMusicInfoTag::ToSortable(SortItem& sortable, Field field) const

@@ -22,6 +22,13 @@ enum DVDOverlayType
   DVDOVERLAY_TYPE_GROUP   = 5,
 };
 
+enum class DVDOverlayStereoView
+{
+  BOTH,
+  LEFT,
+  RIGHT,
+};
+
 class CDVDOverlay : public std::enable_shared_from_this<CDVDOverlay>
 {
 public:
@@ -37,6 +44,8 @@ public:
     m_enableTextAlign = false;
     m_overlayContainerFlushable = true;
     m_setForcedMargins = false;
+    m_discMenu = false;
+    m_stereoView = DVDOverlayStereoView::BOTH;
   }
 
   CDVDOverlay(const CDVDOverlay& src) : std::enable_shared_from_this<CDVDOverlay>(src)
@@ -50,6 +59,8 @@ public:
     m_enableTextAlign = src.m_enableTextAlign;
     m_overlayContainerFlushable = src.m_overlayContainerFlushable;
     m_setForcedMargins = src.m_setForcedMargins;
+    m_discMenu = src.m_discMenu;
+    m_stereoView = src.m_stereoView;
   }
 
   virtual ~CDVDOverlay() = default;
@@ -104,17 +115,29 @@ public:
    */
   bool IsForcedMargins() const { return m_setForcedMargins; }
 
+  /*
+   * \brief Mark the overlay as a disc menu drawn by the input stream rather than a subtitle.
+   */
+  void SetDiscMenu(bool discMenu) { m_discMenu = discMenu; }
+
+  /*
+   * \brief Return true if the overlay is a disc menu drawn by the input stream.
+   */
+  bool IsDiscMenu() const { return m_discMenu; }
+
   double iPTSStartTime;
   double iPTSStopTime;
   bool bForced; // display, no matter what
   bool replace; // replace by next nomatter what stoptime it has
   unsigned long m_textureid;
+  DVDOverlayStereoView m_stereoView;
 
 protected:
   DVDOverlayType m_type;
   bool m_enableTextAlign;
   bool m_overlayContainerFlushable;
   bool m_setForcedMargins;
+  bool m_discMenu;
 };
 
 using VecOverlays = std::vector<std::shared_ptr<CDVDOverlay>>;

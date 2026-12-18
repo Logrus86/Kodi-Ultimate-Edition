@@ -6,6 +6,7 @@
  *  See LICENSES/README.md for more information.
  */
 
+#include "DatabaseManager.h"
 #include "FileItem.h"
 #include "FileItemList.h"
 #include "LangInfo.h"
@@ -13,7 +14,9 @@
 #include "URL.h"
 #include "Util.h"
 #include "filesystem/Directory.h"
+#include "filesystem/SpecialProtocol.h"
 #include "media/MediaType.h"
+#include "music/tags/MusicInfoTag.h"
 #include "platform/Filesystem.h"
 #include "resources/LocalizeStrings.h"
 #include "resources/ResourcesComponent.h"
@@ -21,10 +24,16 @@
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
 #include "settings/lib/SettingsManager.h"
+#include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
+#include "video/VideoDatabase.h"
 #include "video/VideoInfoTag.h"
 
 #include <fstream>
+#include <memory>
+#include <string>
+#include <tuple>
+#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -1008,6 +1017,167 @@ TEST(TestFileItem, TestSimplePathSet)
   EXPECT_EQ("/local/path/dynamic/file.txt", item.GetDynURL().Get());
 }
 
+namespace
+{
+// A plugin item as it looks once playback has resolved it: the path is still the original
+// plugin url, and the dyn path is the thing actually being played.
+// See CPluginDirectory::GetPluginResult.
+CFileItem MakeResolvedPluginItem()
+{
+  CFileItem item;
+  item.SetPath("plugin://plugin.video.test/play/1");
+  item.SetDynPath("/resolved/real-stream.mkv");
+  return item;
+}
+
+// What an add-on hands to Player.updateInfoTag: the original url, and no dyn path of its own.
+CFileItem MakeAddonUpdateItem()
+{
+  CFileItem item;
+  item.SetPath("plugin://plugin.video.test/play/1");
+  return item;
+}
+} // namespace
+
+TEST(TestFileItem, UpdateInfoKeepsAResolvedDynPath)
+{
+  CFileItem target = MakeResolvedPluginItem();
+
+  CFileItem source = MakeAddonUpdateItem();
+  source.SetLabel("Updated title");
+
+  target.UpdateInfo(source);
+
+  EXPECT_EQ("Updated title", target.GetLabel());
+  EXPECT_EQ("/resolved/real-stream.mkv", target.GetDynPath());
+}
+
+TEST(TestFileItem, UpdateInfoUpdatesLabelForResolvedStrm)
+{
+  CFileItem target;
+  target.SetPath("/library/movie.strm");
+  target.SetDynPath("https://example.com/movie.mp4");
+  target.SetLabel("Library title");
+
+  CFileItem source;
+  source.SetPath("/library/movie.strm");
+  source.SetDynPath("https://example.com/movie.mp4");
+  source.SetLabel("Updated title");
+
+  target.UpdateInfo(source);
+
+  EXPECT_EQ("Updated title", target.GetLabel());
+  EXPECT_EQ("https://example.com/movie.mp4", target.GetDynPath());
+}
+
+TEST(TestFileItem, UpdateInfoTakesADynPathTheSourceActuallyHas)
+{
+  CFileItem target = MakeResolvedPluginItem();
+
+  CFileItem source = MakeAddonUpdateItem();
+  source.SetDynPath("/resolved/replacement.mkv");
+
+  target.UpdateInfo(source);
+
+  EXPECT_EQ("/resolved/replacement.mkv", target.GetDynPath());
+}
+
+TEST(TestFileItem, MergeInfoKeepsAResolvedDynPath)
+{
+  CFileItem target = MakeResolvedPluginItem();
+
+  target.MergeInfo(MakeAddonUpdateItem());
+
+  EXPECT_EQ("/resolved/real-stream.mkv", target.GetDynPath());
+}
+
+namespace
+{
+//! Brings the video database up through the database manager, as CFileItem::LoadDetails opens
+//! it, and puts the manager back as it was.
+class CScopedVideoLibrary
+{
+public:
+  CScopedVideoLibrary()
+    : m_advanced(CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()),
+      m_restore(m_advanced->m_databaseVideo)
+  {
+    m_advanced->m_databaseVideo.type = "sqlite3";
+    m_advanced->m_databaseVideo.host = CSpecialProtocol::TranslatePath("special://temp/");
+    m_advanced->m_databaseVideo.name = "TestFileItemVideoLibrary";
+
+    CServiceBroker::GetDatabaseManager().Deinitialize();
+    m_initialized = CServiceBroker::GetDatabaseManager().Initialize();
+  }
+
+  ~CScopedVideoLibrary()
+  {
+    m_advanced->m_databaseVideo = m_restore;
+    CServiceBroker::GetDatabaseManager().Deinitialize();
+  }
+
+  bool IsInitialized() const { return m_initialized; }
+
+private:
+  std::shared_ptr<CAdvancedSettings> m_advanced;
+  DatabaseSettings m_restore;
+  bool m_initialized{false};
+};
+} // namespace
+
+TEST(TestFileItem, LoadDetailsGivesALibraryItemTheFileItPlays)
+{
+  const CScopedVideoLibrary library;
+  ASSERT_TRUE(library.IsInitialized());
+
+  const std::string file{"/media/movies/Movie (2026)/movie.mkv"};
+  int idMovie{-1};
+  {
+    CVideoDatabase db;
+    ASSERT_TRUE(db.Open());
+    CVideoInfoTag movie;
+    movie.m_strTitle = "Movie";
+    movie.m_strFileNameAndPath = file;
+    idMovie = db.SetDetailsForMovie(movie, {});
+    db.Close();
+  }
+  ASSERT_GE(idMovie, 0);
+
+  const std::string path{StringUtils::Format("videodb://movies/titles/{}", idMovie)};
+  CFileItem item(path, false);
+
+  ASSERT_TRUE(item.LoadDetails());
+  EXPECT_EQ(path, item.GetPath());
+  EXPECT_EQ(file, item.GetDynPath());
+}
+
+TEST(TestFileItem, GetSubtitleAnchorPathUsesDynPathForRegularFiles)
+{
+  CFileItem item;
+  item.SetPath("/local/path/video.mkv");
+  item.SetDynPath("smb://server/share/video.mkv");
+
+  EXPECT_EQ("smb://server/share/video.mkv", item.GetSubtitleAnchorPath());
+}
+
+TEST(TestFileItem, GetSubtitleAnchorPathUsesPathForStrmFiles)
+{
+  CFileItem item;
+  item.SetPath("/local/path/video.strm");
+  item.SetDynPath("https://example.com/video.m3u8");
+
+  EXPECT_EQ("/local/path/video.strm", item.GetSubtitleAnchorPath());
+}
+
+TEST(TestFileItem, GetSubtitleAnchorPathUsesDynPathForPluginStrmRoutes)
+{
+  CFileItem item;
+  item.SetPath("plugin://plugin.video.example/play/video.strm");
+  item.SetDynPath("https://example.com/video.m3u8");
+
+  EXPECT_EQ("https://example.com/video.m3u8", item.GetSubtitleAnchorPath());
+}
+
 TEST(TestFileItem, TestLabel)
 {
   CFileItem item("My Item Label");
@@ -1142,6 +1312,50 @@ INSTANTIATE_TEST_SUITE_P(EpisodeLabel,
                          [](const testing::TestParamInfo<EpisodeLabelTestCase>& info)
                          { return info.param.testName; });
 
+TEST(TestFileItemList, StackRecordsWhatItsPartsAre)
+{
+  // Nothing is read from disc here: a part naming a disc structure stacks on its label alone
+  const auto digestOf = [](const CDateTime& firstDate, int64_t firstSize,
+                           const CDateTime& secondDate, int64_t secondSize)
+  {
+    CFileItemList items(R"(D:\Movies\)");
+    for (const auto& [name, date, size] : {std::tuple{"movie_part1", firstDate, firstSize},
+                                           std::tuple{"movie_part2", secondDate, secondSize}})
+    {
+      auto item = std::make_shared<CFileItem>(
+          std::string{R"(D:\Movies\)"} + name + R"(\VIDEO_TS.IFO)", false);
+      item->SetLabel(name);
+      item->SetDateTime(date);
+      item->SetSize(size);
+      items.Add(std::move(item));
+    }
+    items.Stack();
+
+    EXPECT_EQ(items.Size(), 1);
+    return items.Size() == 1 ? items[0]->GetProperty(PROPERTY_STACK_DIGEST).asString() : "";
+  };
+
+  const CDateTime older{2020, 1, 1, 0, 0, 0};
+  const CDateTime middle{2023, 1, 1, 0, 0, 0};
+  const CDateTime newer{2026, 1, 1, 0, 0, 0};
+
+  const std::string stack{digestOf(newer, 100, older, 100)};
+  EXPECT_FALSE(stack.empty());
+
+  // the same parts always describe the same stack
+  EXPECT_EQ(digestOf(newer, 100, older, 100), stack);
+
+  // the stack takes the date and the total size of its first part, so neither a part that has
+  // changed without becoming the newest..
+  EXPECT_NE(digestOf(newer, 100, middle, 100), stack);
+
+  // ..nor one that has changed without altering the total may look the same
+  EXPECT_NE(digestOf(newer, 90, older, 110), stack);
+
+  // a change to the first part is of course seen as well
+  EXPECT_NE(digestOf(middle, 100, older, 100), stack);
+}
+
 TEST(TestFileItemList, StackSkipsUnchangedFolders)
 {
   std::error_code ec;
@@ -1173,4 +1387,217 @@ TEST(TestFileItemList, StackSkipsUnchangedFolders)
   }
 
   XFILE::CDirectory::RemoveRecursive(tempPath);
+}
+
+TEST(TestFileItemList, AssignKeepsTheListsOwnArt)
+{
+  // A directory provider can describe what is being browsed with art on the
+  // list itself; xbmcplugin.setPluginFanart() is one
+  CFileItemList source("plugin://plugin.test/");
+  source.SetArt("fanart", "special://temp/fanart.jpg");
+  source.Add(std::make_shared<CFileItem>("item"));
+
+  CFileItemList assigned;
+  assigned.Assign(source);
+  EXPECT_EQ(assigned.GetArt("fanart"), "special://temp/fanart.jpg");
+
+  CFileItemList appended;
+  appended.Assign(source, true);
+  EXPECT_EQ(appended.GetArt("fanart"), "special://temp/fanart.jpg");
+}
+
+namespace
+{
+constexpr const char* DISC{"/movies/disc.iso"};
+constexpr const char* PLAYLIST_1{
+    "bluray://udf%3a%2f%2f%2fmovies%2fdisc.iso%2f/BDMV/PLAYLIST/00001.mpls"};
+constexpr const char* PLAYLIST_2{
+    "bluray://udf%3a%2f%2f%2fmovies%2fdisc.iso%2f/BDMV/PLAYLIST/00002.mpls"};
+
+CFileItem MakeItem(const std::string& path, const std::string& dynPath = "")
+{
+  CFileItem item(path, false);
+  if (!dynPath.empty())
+    item.SetDynPath(dynPath);
+  return item;
+}
+
+CFileItem MakeLibraryItem(const std::string& path,
+                          const std::string& dynPath,
+                          int dbId,
+                          const std::string& type = MediaTypeEpisode,
+                          int fileId = -1,
+                          bool hasVersions = false)
+{
+  CFileItem item{MakeItem(path, dynPath)};
+  CVideoInfoTag* tag{item.GetVideoInfoTag()};
+  tag->m_iDbId = dbId;
+  tag->m_type = type;
+  tag->m_iFileId = fileId;
+  tag->SetHasVideoVersions(hasVersions);
+  return item;
+}
+
+bool Same(const CFileItem& a, const CFileItem& b)
+{
+  return a.IsSamePath(&b);
+}
+} // namespace
+
+TEST(TestFileItemIsSamePath, PlainPaths)
+{
+  EXPECT_TRUE(Same(MakeItem("/a.mkv"), MakeItem("/a.mkv")));
+  EXPECT_FALSE(Same(MakeItem("/a.mkv"), MakeItem("/b.mkv")));
+  EXPECT_FALSE(Same(MakeItem(""), MakeItem("")));
+  EXPECT_FALSE(MakeItem("/a.mkv").IsSamePath(nullptr));
+}
+
+TEST(TestFileItemIsSamePath, StackPartsAreToldApartByStart)
+{
+  CFileItem part1{MakeItem("/a.mkv")};
+  part1.SetProperty("item_start", 0);
+  CFileItem part2{MakeItem("/a.mkv")};
+  part2.SetProperty("item_start", 3600);
+
+  EXPECT_TRUE(Same(part1, part1));
+  EXPECT_FALSE(Same(part1, part2));
+}
+
+TEST(TestFileItemIsSamePath, BlurayPlaylistsWithoutLibraryIdentity)
+{
+  EXPECT_TRUE(Same(MakeItem(DISC, PLAYLIST_1), MakeItem(DISC, PLAYLIST_1)));
+  EXPECT_FALSE(Same(MakeItem(DISC, PLAYLIST_1), MakeItem(DISC, PLAYLIST_2)));
+  // An unresolved disc is not the same as a playlist on it
+  EXPECT_FALSE(Same(MakeItem(DISC), MakeItem(DISC, PLAYLIST_1)));
+}
+
+// A library item whose playlist has been changed is still the same item, so that lists holding
+// the old playlist can be updated
+TEST(TestFileItemIsSamePath, BlurayLibraryItemMatchesAcrossPlaylistChange)
+{
+  const CFileItem before{MakeLibraryItem(DISC, PLAYLIST_1, 7)};
+  const CFileItem after{MakeLibraryItem(DISC, PLAYLIST_2, 7)};
+  EXPECT_TRUE(Same(before, after));
+
+  // The disc itself, not yet resolved, is also the same item
+  EXPECT_TRUE(Same(MakeLibraryItem(DISC, "", 7), after));
+}
+
+TEST(TestFileItemIsSamePath, BlurayDifferentEpisodesOnOneDiscDiffer)
+{
+  EXPECT_FALSE(Same(MakeLibraryItem(DISC, PLAYLIST_1, 7), MakeLibraryItem(DISC, PLAYLIST_1, 8)));
+  EXPECT_FALSE(Same(MakeLibraryItem(DISC, PLAYLIST_1, 7), MakeLibraryItem(DISC, PLAYLIST_2, 8)));
+  EXPECT_FALSE(Same(MakeLibraryItem(DISC, PLAYLIST_1, 7, MediaTypeEpisode),
+                    MakeLibraryItem(DISC, PLAYLIST_1, 7, MediaTypeMovie)));
+}
+
+TEST(TestFileItemIsSamePath, BlurayMovieVersionsAreToldApartByFile)
+{
+  const CFileItem theatrical{MakeLibraryItem(DISC, PLAYLIST_1, 3, MediaTypeMovie, 10, true)};
+  const CFileItem extended{MakeLibraryItem(DISC, PLAYLIST_2, 3, MediaTypeMovie, 11, true)};
+  const CFileItem theatricalMoved{MakeLibraryItem(DISC, PLAYLIST_2, 3, MediaTypeMovie, 10, true)};
+
+  EXPECT_FALSE(Same(theatrical, extended));
+  EXPECT_TRUE(Same(theatrical, theatricalMoved));
+}
+
+// Replacing a version's file gives it a new file id, so an update for it names the file it replaced
+TEST(TestFileItemIsSamePath, BlurayMovieVersionMatchesAcrossReplacedFile)
+{
+  const CFileItem queued{MakeLibraryItem(DISC, PLAYLIST_1, 3, MediaTypeMovie, 10, true)};
+  CFileItem update{MakeLibraryItem(DISC, PLAYLIST_2, 3, MediaTypeMovie, 12, true)};
+  EXPECT_FALSE(Same(queued, update));
+
+  update.SetProperty("replaced_file_id", 10);
+  EXPECT_TRUE(Same(queued, update));
+  EXPECT_TRUE(Same(update, queued));
+
+  // Another version of the movie is still not it
+  const CFileItem other{MakeLibraryItem(DISC, PLAYLIST_1, 3, MediaTypeMovie, 11, true)};
+  EXPECT_FALSE(Same(other, update));
+}
+
+// Items listed by the version manager are typed as versions and carry the file id as their db id
+TEST(TestFileItemIsSamePath, VersionTypedItemMatchesAcrossReplacedFile)
+{
+  const CFileItem listed{MakeLibraryItem(DISC, PLAYLIST_1, 10, MediaTypeVideoVersion, 10)};
+  CFileItem update{MakeLibraryItem(DISC, PLAYLIST_2, 12, MediaTypeVideoVersion, 12)};
+  EXPECT_FALSE(Same(listed, update));
+
+  update.SetProperty("replaced_file_id", 10);
+  EXPECT_TRUE(Same(listed, update));
+  EXPECT_TRUE(Same(update, listed));
+
+  const CFileItem other{MakeLibraryItem(DISC, PLAYLIST_1, 11, MediaTypeVideoVersion, 11)};
+  EXPECT_FALSE(Same(other, update));
+}
+
+TEST(TestFileItemIsSamePath, VersionTypeFolderIsNotAnAsset)
+{
+  const CFileItem folder{
+      MakeLibraryItem("videodb://movies/videoversions/10", "", 10, MediaTypeVideoVersion)};
+  CFileItem update{MakeLibraryItem(DISC, PLAYLIST_2, 12, MediaTypeVideoVersion, 12)};
+  update.SetProperty("replaced_file_id", 10);
+  EXPECT_FALSE(Same(folder, update));
+  EXPECT_FALSE(Same(update, folder));
+
+  const CFileItem sameFolder{
+      MakeLibraryItem("videodb://movies/videoversions/10/", "", 10, MediaTypeVideoVersion)};
+  EXPECT_TRUE(Same(folder, sameFolder));
+}
+
+TEST(TestFileItemIsSamePath, BlurayFallsBackToPlaylistWhenOneSideHasNoIdentity)
+{
+  const CFileItem library{MakeLibraryItem(DISC, PLAYLIST_1, 7)};
+  EXPECT_TRUE(Same(library, MakeItem(DISC, PLAYLIST_1)));
+  EXPECT_FALSE(Same(library, MakeItem(DISC, PLAYLIST_2)));
+}
+
+TEST(TestFileItemIsSamePath, LibraryIdentityAcrossDifferentPaths)
+{
+  EXPECT_TRUE(Same(MakeLibraryItem("/a.mkv", "", 7), MakeLibraryItem("/b.mkv", "", 7)));
+  EXPECT_FALSE(Same(MakeLibraryItem("/a.mkv", "", 7), MakeLibraryItem("/b.mkv", "", 8)));
+  EXPECT_FALSE(Same(MakeLibraryItem("/a.mkv", "", 7, MediaTypeEpisode),
+                    MakeLibraryItem("/b.mkv", "", 7, MediaTypeMovie)));
+}
+
+TEST(TestFileItemIsSamePath, VideoDbItemResolvesThroughItsFile)
+{
+  CFileItem dbItem{MakeItem("videodb://tvshows/titles/1/1/5")};
+  dbItem.GetVideoInfoTag()->SetFileNameAndPath("/shows/s01e05.mkv");
+
+  EXPECT_TRUE(Same(dbItem, MakeItem("/shows/s01e05.mkv")));
+  EXPECT_TRUE(Same(MakeItem("/shows/s01e05.mkv"), dbItem));
+  EXPECT_FALSE(Same(dbItem, MakeItem("/shows/s01e06.mkv")));
+}
+
+TEST(TestFileItemIsSamePath, MusicDbItemResolvesThroughItsFile)
+{
+  CFileItem dbItem{MakeItem("musicdb://songs/12")};
+  dbItem.GetMusicInfoTag()->SetURL("/music/a.mp3");
+
+  EXPECT_TRUE(Same(dbItem, MakeItem("/music/a.mp3")));
+  EXPECT_TRUE(Same(MakeItem("/music/a.mp3"), dbItem));
+  EXPECT_FALSE(Same(dbItem, MakeItem("/music/b.mp3")));
+}
+
+TEST(TestFileItemIsSamePath, OriginalListItemUrlIsTheIdentity)
+{
+  CFileItem resolved{MakeItem("/resolved/stream.mkv")};
+  resolved.SetProperty("original_listitem_url", "plugin://source/item/1");
+
+  EXPECT_TRUE(Same(resolved, MakeItem("plugin://source/item/1")));
+  EXPECT_FALSE(Same(resolved, MakeItem("plugin://source/item/2")));
+}
+
+TEST(TestFileItemList, AddSortMethodLeavesTheSortOrderToTheView)
+{
+  CFileItemList items;
+  items.AddSortMethod(SortBy::DATE, 552, LABEL_MASKS());
+  items.AddSortMethod(SortBy::LABEL, SortAttributeNone, 551, LABEL_MASKS());
+
+  const auto& details = items.GetSortDetails();
+  ASSERT_EQ(2u, details.size());
+  for (const auto& sort : details)
+    EXPECT_EQ(SortOrder::NONE, sort.m_sortDescription.sortOrder);
 }

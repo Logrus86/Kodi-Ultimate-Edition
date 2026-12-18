@@ -182,6 +182,7 @@ bool CRenderManager::Configure()
 
   if (m_pRenderer)
   {
+    m_pRenderer->PrepareForReconfigure();
     DeleteRenderer();
   }
 
@@ -214,7 +215,7 @@ bool CRenderManager::Configure()
 
     m_playerPort->UpdateRenderInfo(info);
     m_playerPort->UpdateGuiRender(true);
-    m_playerPort->UpdateVideoRender(m_pRenderer->HasVideoPlane());
+    m_playerPort->UpdateVideoRender(m_pRenderer->VideoBypassesFramebuffer());
 
     m_queued.clear();
     m_discard.clear();
@@ -235,6 +236,7 @@ bool CRenderManager::Configure()
     m_clockSync.Reset();
     m_dvdClock.SetVsyncAdjust(0);
     m_overlays.Reset();
+    OVERLAY::MarkDirty();
     m_overlays.SetStereoMode(m_picture.stereoMode);
 
     m_renderState = STATE_CONFIGURED;
@@ -349,7 +351,8 @@ void CRenderManager::FrameMove()
     m_bRenderGUI = true;
   }
 
-  m_playerPort->UpdateGuiRender(IsGuiLayer() || !m_pRenderer->HasVideoPlane() || firstFrame);
+  m_playerPort->UpdateGuiRender(IsGuiLayer() || !m_pRenderer->VideoBypassesFramebuffer() ||
+                                firstFrame);
 
   // Run libass for the current PTS and cache the output for ConvertLibass
   // to use during the render pass. PrepareOverlays MarkDirty's on libass
@@ -510,6 +513,15 @@ void CRenderManager::DeleteRenderer()
   }
 }
 
+bool CRenderManager::CompositeVideoCapture(KODI::RENDERING::CAPTURE::CaptureResult& result)
+{
+  std::unique_lock lock(m_statelock);
+  if (m_renderState != STATE_CONFIGURED || !m_pRenderer)
+    return true;
+
+  return m_pRenderer->CompositeVideoCapture(result);
+}
+
 void CRenderManager::ServiceVideoCaptures()
 {
   using namespace KODI::RENDERING::CAPTURE;
@@ -522,12 +534,18 @@ void CRenderManager::ServiceVideoCaptures()
   if (requests.empty())
     return;
 
-  // video composited outside Kodi's GL (D2P plane, Android video surface,
-  // webOS video plane) leaves nothing in the framebuffer to copy
-  if (m_pRenderer->HasVideoPlane())
+  // the renderer does not draw video into the framebuffer, so the copy-back
+  // below would capture the GUI (if any) instead of the video; fail the request
+  if (m_pRenderer->VideoBypassesFramebuffer())
   {
     for (const auto& request : requests)
-      captureService->Fail(request);
+    {
+      CaptureResult result;
+      if (m_pRenderer->CaptureVideoFrame(request->spec, result))
+        captureService->Complete(request, std::move(result));
+      else
+        captureService->Fail(request);
+    }
     return;
   }
 
@@ -628,6 +646,14 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
   // the just-presented region is video-only: OSD, GUI and subtitles come later
   if (presented)
     ServiceVideoCaptures();
+
+  if (presented && !gui)
+  {
+    CRect src, dst, view;
+    m_pRenderer->GetVideoRect(src, dst, view);
+    m_overlays.SetVideoRect(src, dst, view);
+    m_overlays.RenderHDROverlays(m_presentsource);
+  }
 
   if (gui)
   {
@@ -1042,7 +1068,14 @@ void CRenderManager::PrepareNextRender()
       m_videoDelay -
       static_cast<double>(CServiceBroker::GetWinSystem()->GetFrameLatencyAdjustment()));
 
-  const bool isPaused = m_dvdClock.IsPaused();
+  // While the clock is paused, frameOnScreen does not advance, so adding the display
+  // latency would pick a frame ahead of the one actually shown. That only holds for
+  // renderers that draw the video into our framebuffer and re-pick every refresh.
+  // Renderers that hand frames to a hardware plane queue (VideoBypassesFramebuffer)
+  // cannot take a released frame back: frames released without the latency during an
+  // internal pause (caching, display reset) keep that lead and video stays ahead of audio.
+  const bool isPaused =
+      m_dvdClock.IsPaused() && !(m_pRenderer && m_pRenderer->VideoBypassesFramebuffer());
   double renderPts = frameOnScreen;
   if (!isPaused)
     renderPts += m_displayLatency;

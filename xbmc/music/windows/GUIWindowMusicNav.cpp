@@ -383,6 +383,19 @@ bool CGUIWindowMusicNav::Update(const std::string &strDirectory, bool updateFilt
   return false;
 }
 
+void CGUIWindowMusicNav::OnFilterItems(const std::string& filter)
+{
+  // stop before the item paths are changed, the loader thread reads them
+  const bool loading = m_thumbLoader.IsLoading();
+  if (loading)
+    m_thumbLoader.StopThread();
+
+  CGUIWindowMusicBase::OnFilterItems(filter);
+
+  if (loading)
+    m_thumbLoader.Load(*m_unfilteredItems);
+}
+
 bool CGUIWindowMusicNav::GetDirectory(const std::string &strDirectory, CFileItemList &items)
 {
   if (strDirectory.empty())
@@ -593,8 +606,9 @@ void CGUIWindowMusicNav::GetContextButtons(int itemNumber, CContextButtons &butt
       if (CServiceBroker::GetMediaManager().IsDiscInDrive() && MUSIC::IsCDDA(*item))
       {
         // those cds can also include Audio Tracks: CDExtra and MixedMode!
-        MEDIA_DETECT::CCdInfo* pCdInfo = CServiceBroker::GetMediaManager().GetCdInfo();
-        if (pCdInfo->IsAudio(1) || pCdInfo->IsCDExtra(1) || pCdInfo->IsMixedMode(1))
+        const std::shared_ptr<MEDIA_DETECT::CCdInfo> pCdInfo{
+            CServiceBroker::GetMediaManager().GetCdInfo()};
+        if (pCdInfo && (pCdInfo->IsAudio(1) || pCdInfo->IsCDExtra(1) || pCdInfo->IsMixedMode(1)))
         {
           if (CServiceBroker::GetJobManager()->IsProcessing("cdrip"))
             buttons.Add(CONTEXT_BUTTON_CANCEL_RIP_CD, 14100);
@@ -959,7 +973,7 @@ std::string CGUIWindowMusicNav::GetStartFolder(const std::string &dir)
   static const auto map = std::map<std::string, std::string>{
       {"albums", "musicdb://albums/"},
       {"artists", "musicdb://artists/"},
-      {"boxsets", "musicdb://boxsets/"},
+      {"boxsets", "musicdb://albums/?boxset=true"},
       {"compilations", "musicdb://compilations/"},
       {"files", "sources://music/"},
       {"genres", "musicdb://genres/"},

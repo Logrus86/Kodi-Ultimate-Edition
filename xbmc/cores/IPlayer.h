@@ -30,6 +30,11 @@ class CStreamDetails;
 class CAction;
 class IPlayerCallback;
 
+namespace KODI::RENDERING::CAPTURE
+{
+struct CaptureResult;
+} // namespace KODI::RENDERING::CAPTURE
+
 class CPlayerOptions
 {
 public:
@@ -188,6 +193,10 @@ public:
   
   virtual void Seek(bool bPlus = true, bool bLargeStep = false, bool bChapterOverride = false) = 0;
   virtual bool SeekScene(Direction seekDirection) { return false; }
+  virtual void SeekChapterOrSceneOrBigStep(Direction direction)
+  {
+    Seek(direction == Direction::FORWARD, true, true);
+  }
   virtual void SeekPercentage(float fPercent = 0){}
   virtual void SetMute(bool bOnOff){}
   virtual void SetVolume(float volume){}
@@ -315,6 +324,10 @@ public:
   virtual void FrameMove() {};
 #endif
   virtual void Render(bool clear, uint32_t alpha = 255, bool gui = true) {}
+  virtual bool CompositeVideoCapture(KODI::RENDERING::CAPTURE::CaptureResult& result)
+  {
+    return true;
+  }
   virtual void FlushRenderer() {}
   virtual void SetRenderViewMode(int mode, float zoom, float par, float shift, bool stretch) {}
   virtual float GetRenderAspectRatio() const { return 1.0; }
@@ -327,6 +340,7 @@ public:
    */
   virtual bool HasVisibleOverlay() const { return false; }
   virtual bool IsLiveStream() const { return false; }
+  virtual bool IsStreaming() const { return false; }
   virtual void GetRects(CRect& source, CRect& dest, CRect& view) const
   {
     source = {};

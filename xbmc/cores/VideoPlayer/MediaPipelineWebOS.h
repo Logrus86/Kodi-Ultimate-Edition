@@ -156,12 +156,11 @@ public:
   ~CMediaPipelineWebOS() override;
 
   /**
-   * @brief Check if a codec is supported by the pipeline.
-   * @param codec AVCodecID to check.
-   * @param profile profile to check.
+   * @brief Check if a stream is supported by the pipeline.
+   * @param hint stream info to check.
    * @return True if supported, false otherwise.
    */
-  static bool Supports(AVCodecID codec, int profile);
+  static bool Supports(const CDVDStreamInfo& hint);
 
   /**
    * @brief Flush all pending video messages.
@@ -409,10 +408,10 @@ private:
   void SetupBitstreamConverter(CDVDStreamInfo& hint);
 
   /**
-   * @brief Updates ActiveAE volume setting based on current audio state.
-   * @param playing True if media is currently playing, false otherwise.
+   * @brief Claims the audio device for the pipeline or hands it back to ActiveAE.
+   * @param pipelineOwns True while the pipeline needs exclusive access to the audio device.
    */
-  void UpdateGUISounds(bool playing);
+  void RequestAudioDevice(bool pipelineOwns);
 
   /**
    * @brief Callback for media events.
@@ -514,7 +513,10 @@ private:
   CRenderManager& m_renderManager;
   CDVDClock& m_clock;
   CDVDOverlayContainer& m_overlayContainer;
-  bool m_hasAudio{true};
+  std::atomic<bool> m_hasAudio{true};
+
+  std::mutex m_audioDeviceMutex;
+  bool m_ownsAudioDevice{false};
 
   std::atomic<bool> m_videoClosed{true};
   std::atomic<bool> m_audioClosed{true};

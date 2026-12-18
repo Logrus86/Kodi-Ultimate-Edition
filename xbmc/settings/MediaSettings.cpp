@@ -33,6 +33,8 @@
 #include "video/VideoDatabase.h"
 #include "video/VideoLibraryQueue.h"
 
+#include <algorithm>
+#include <array>
 #include <limits.h>
 #include <mutex>
 #include <string>
@@ -105,6 +107,7 @@ bool CMediaSettings::Load(const TiXmlNode *settings)
     XMLUtils::GetBoolean(pElement, "nonlinstretch", m_defaultVideoSettings.m_CustomNonLinStretch);
     if (!XMLUtils::GetInt(pElement, "stereomode", m_defaultVideoSettings.m_StereoMode))
       m_defaultVideoSettings.m_StereoMode = 0;
+    XMLUtils::GetBoolean(pElement, "stereoinvert", m_defaultVideoSettings.m_StereoInvert);
     if (!XMLUtils::GetInt(pElement, "centermixlevel", m_defaultVideoSettings.m_CenterMixLevel))
       m_defaultVideoSettings.m_CenterMixLevel = 0;
 
@@ -166,14 +169,14 @@ bool CMediaSettings::Load(const TiXmlNode *settings)
   if (pElement)
   {
     int tmp;
-    if (XMLUtils::GetInt(pElement, "watchmodemovies", tmp, (int)WatchedModeAll, (int)WatchedModeWatched))
-      m_watchedModes["movies"] = (WatchedMode)tmp;
-    if (XMLUtils::GetInt(pElement, "watchmodetvshows", tmp, (int)WatchedModeAll, (int)WatchedModeWatched))
-      m_watchedModes["tvshows"] = (WatchedMode)tmp;
-    if (XMLUtils::GetInt(pElement, "watchmodemusicvideos", tmp, (int)WatchedModeAll, (int)WatchedModeWatched))
-      m_watchedModes["musicvideos"] = (WatchedMode)tmp;
-    if (XMLUtils::GetInt(pElement, "watchmoderecordings", tmp, static_cast<int>(WatchedModeAll), static_cast<int>(WatchedModeWatched)))
-      m_watchedModes["recordings"] = static_cast<WatchedMode>(tmp);
+    if (XMLUtils::GetInt(pElement, "watchmodemovies", tmp) && IsValidWatchedMode(tmp))
+      m_watchedModes["movies"] = WatchedMode{tmp};
+    if (XMLUtils::GetInt(pElement, "watchmodetvshows", tmp) && IsValidWatchedMode(tmp))
+      m_watchedModes["tvshows"] = WatchedMode{tmp};
+    if (XMLUtils::GetInt(pElement, "watchmodemusicvideos", tmp) && IsValidWatchedMode(tmp))
+      m_watchedModes["musicvideos"] = WatchedMode{tmp};
+    if (XMLUtils::GetInt(pElement, "watchmoderecordings", tmp) && IsValidWatchedMode(tmp))
+      m_watchedModes["recordings"] = WatchedMode{tmp};
 
     const TiXmlElement *pChild = pElement->FirstChildElement("playlist");
     if (pChild)
@@ -227,6 +230,7 @@ bool CMediaSettings::Save(TiXmlNode *settings) const
   XMLUtils::SetFloat(pNode, "subtitledelay", m_defaultVideoSettings.m_SubtitleDelay);
   XMLUtils::SetBoolean(pNode, "nonlinstretch", m_defaultVideoSettings.m_CustomNonLinStretch);
   XMLUtils::SetInt(pNode, "stereomode", m_defaultVideoSettings.m_StereoMode);
+  XMLUtils::SetBoolean(pNode, "stereoinvert", m_defaultVideoSettings.m_StereoInvert);
   XMLUtils::SetInt(pNode, "centermixlevel", m_defaultVideoSettings.m_CenterMixLevel);
   XMLUtils::SetInt(pNode, "tonemapmethod", m_defaultVideoSettings.m_ToneMapMethod);
   XMLUtils::SetFloat(pNode, "tonemapparam", m_defaultVideoSettings.m_ToneMapParam);
@@ -277,10 +281,14 @@ bool CMediaSettings::Save(TiXmlNode *settings) const
       return false;
   }
 
-  XMLUtils::SetInt(pNode, "watchmodemovies", m_watchedModes.find("movies")->second);
-  XMLUtils::SetInt(pNode, "watchmodetvshows", m_watchedModes.find("tvshows")->second);
-  XMLUtils::SetInt(pNode, "watchmodemusicvideos", m_watchedModes.find("musicvideos")->second);
-  XMLUtils::SetInt(pNode, "watchmoderecordings", m_watchedModes.find("recordings")->second);
+  XMLUtils::SetInt(pNode, "watchmodemovies",
+                   static_cast<int>(m_watchedModes.find("movies")->second));
+  XMLUtils::SetInt(pNode, "watchmodetvshows",
+                   static_cast<int>(m_watchedModes.find("tvshows")->second));
+  XMLUtils::SetInt(pNode, "watchmodemusicvideos",
+                   static_cast<int>(m_watchedModes.find("musicvideos")->second));
+  XMLUtils::SetInt(pNode, "watchmoderecordings",
+                   static_cast<int>(m_watchedModes.find("recordings")->second));
 
   TiXmlElement videoPlaylistNode("playlist");
   playlistNode = pNode->InsertEndChild(videoPlaylistNode);
@@ -293,38 +301,6 @@ bool CMediaSettings::Save(TiXmlNode *settings) const
 
   return true;
 }
-
-#if HAS_DS_PLAYER
-void CMediaSettings::OnSettingChanged(const std::shared_ptr<const CSetting>& setting)
-{
-  if (setting == NULL)
-    return;
-
-  const std::string &settingId = setting->GetId();
-
-  if (settingId == CSettings::SETTING_DSPLAYER_SANEARDEVICES
-    || settingId == CSettings::SETTING_DSPLAYER_SANEAREXCLUSIVE
-    || settingId == CSettings::SETTING_DSPLAYER_SANEARALLOWBITSTREAM
-    || settingId == CSettings::SETTING_DSPLAYER_SANEARSTEREOCROSSFEED
-    || settingId == CSettings::SETTING_DSPLAYER_SANEARIGNORESYSTEMCHANNELMIXER
-    || settingId == CSettings::SETTING_DSPLAYER_SANEARCUTOFF
-    || settingId == CSettings::SETTING_DSPLAYER_SANEARLEVEL
-    )
-    CGraphFilters::Get()->SetSanearSettings();
-
-  if (setting->GetId() == CSettings::SETTING_VIDEOLIBRARY_SHOWUNWATCHEDPLOTS)
-    CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::VideoLibrary, "OnRefresh");
-}
-#else
-void CMediaSettings::OnSettingChanged(const std::shared_ptr<const CSetting>& setting)
-{
-  if (setting == nullptr)
-    return;
-
-  if (setting->GetId() == CSettings::SETTING_VIDEOLIBRARY_SHOWUNWATCHEDPLOTS)
-    CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::VideoLibrary, "OnRefresh");
-}
-#endif
 
 void CMediaSettings::OnSettingAction(const std::shared_ptr<const CSetting>& setting)
 {
@@ -435,34 +411,55 @@ void CMediaSettings::OnSettingAction(const std::shared_ptr<const CSetting>& sett
   }
 }
 
-int CMediaSettings::GetWatchedMode(const std::string &content) const
+void CMediaSettings::OnSettingChanged(const std::shared_ptr<const CSetting>& setting)
+{
+  if (!setting)
+    return;
+
+  const std::string& settingId{setting->GetId()};
+#if HAS_DS_PLAYER
+  if (settingId == CSettings::SETTING_DSPLAYER_SANEARDEVICES
+    || settingId == CSettings::SETTING_DSPLAYER_SANEAREXCLUSIVE
+    || settingId == CSettings::SETTING_DSPLAYER_SANEARALLOWBITSTREAM
+    || settingId == CSettings::SETTING_DSPLAYER_SANEARSTEREOCROSSFEED
+    || settingId == CSettings::SETTING_DSPLAYER_SANEARIGNORESYSTEMCHANNELMIXER
+    || settingId == CSettings::SETTING_DSPLAYER_SANEARCUTOFF
+    || settingId == CSettings::SETTING_DSPLAYER_SANEARLEVEL
+    )
+    CGraphFilters::Get()->SetSanearSettings();
+
+#endif
+  if (settingId == CSettings::SETTING_VIDEOLIBRARY_SHOWUNWATCHEDPLOTS)
+    CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::VideoLibrary, "OnRefresh");
+}
+
+WatchedMode CMediaSettings::GetWatchedMode(const std::string& content) const
 {
   std::unique_lock lock(m_critical);
-  WatchedModes::const_iterator it = m_watchedModes.find(GetWatchedContent(content));
-  if (it != m_watchedModes.end())
+  if (const auto it = m_watchedModes.find(GetWatchedContent(content)); it != m_watchedModes.end())
     return it->second;
 
-  return WatchedModeAll;
+  return WatchedMode::ALL;
 }
 
 void CMediaSettings::SetWatchedMode(const std::string &content, WatchedMode mode)
 {
   std::unique_lock lock(m_critical);
-  WatchedModes::iterator it = m_watchedModes.find(GetWatchedContent(content));
-  if (it != m_watchedModes.end())
+  if (const auto it = m_watchedModes.find(GetWatchedContent(content)); it != m_watchedModes.end())
     it->second = mode;
 }
 
-void CMediaSettings::CycleWatchedMode(const std::string &content)
+void CMediaSettings::CycleWatchedMode(const std::string& content)
 {
   std::unique_lock lock(m_critical);
-  WatchedModes::iterator it = m_watchedModes.find(GetWatchedContent(content));
-  if (it != m_watchedModes.end())
-  {
-    it->second = (WatchedMode)((int)it->second + 1);
-    if (it->second > WatchedModeWatched)
-      it->second = WatchedModeAll;
-  }
+  if (const auto it = m_watchedModes.find(GetWatchedContent(content)); it != m_watchedModes.end())
+    CycleWatchedMode(it->second);
+}
+
+void CMediaSettings::CycleWatchedMode(WatchedMode& mode)
+{
+  const int next_val = (static_cast<int>(mode) + 1) % WatchedModesCount();
+  mode = WatchedMode{next_val};
 }
 
 std::string CMediaSettings::GetWatchedContent(const std::string &content)
@@ -471,4 +468,47 @@ std::string CMediaSettings::GetWatchedContent(const std::string &content)
     return "tvshows";
 
   return content;
+}
+
+std::string CMediaSettings::LocalizeWatchedMode(WatchedMode mode)
+{
+  static constexpr int UNMAPPED = -1;
+
+  static constexpr auto messagesMap = []()
+  {
+    // WatchedMode::COUNT itself is excluded from the array
+    std::array<int, static_cast<std::size_t>(WatchedMode::COUNT)> messages{};
+    messages.fill(UNMAPPED);
+
+    messages[static_cast<int>(WatchedMode::ALL)] = 16100; // All videos
+    messages[static_cast<int>(WatchedMode::UNWATCHED)] = 16101; // Unwatched
+    messages[static_cast<int>(WatchedMode::WATCHED)] = 16102; // Watched
+
+    return messages;
+  }();
+
+  // Compile-time check that every enum value has a message
+  static_assert(std::ranges::find(messagesMap, UNMAPPED) == messagesMap.end(),
+                "message number missing for enum value");
+
+  // Special handling for the COUNT sentinel value, excluded from the array
+  // message 13205: Unknown
+  const int msgId = (mode == WatchedMode::COUNT) ? 13205 : messagesMap[static_cast<int>(mode)];
+  return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(msgId);
+}
+
+bool CMediaSettings::IsValidWatchedMode(int value)
+{
+  return value >= static_cast<int>(WatchedMode::ALL) &&
+         value < static_cast<int>(WatchedMode::COUNT);
+}
+
+std::optional<WatchedMode> CMediaSettings::ToWatchedMode(int value)
+{
+  return IsValidWatchedMode(value) ? std::optional{WatchedMode{value}} : std::nullopt;
+}
+
+int CMediaSettings::WatchedModesCount()
+{
+  return static_cast<int>(WatchedMode::COUNT);
 }

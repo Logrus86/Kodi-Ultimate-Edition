@@ -30,6 +30,7 @@
 #include "utils/XBMCTinyXML2.h"
 #include "utils/log.h"
 #include "video/VideoDatabase.h"
+#include "video/VideoInfoScanner.h"
 #include "video/VideoInfoTag.h"
 
 #include <algorithm>
@@ -42,7 +43,9 @@
 namespace KODI::VIDEO::UTILS
 {
 
-std::string FindTrailer(const CFileItem& item, KODI::REGEXP::RegExpCache* cache /* = nullptr */)
+std::string FindTrailer(const CFileItem& item,
+                        bool movieFolder,
+                        KODI::REGEXP::RegExpCache* cache /* = nullptr */)
 {
   std::string strFile2;
   std::string strFile = item.GetPath();
@@ -66,19 +69,26 @@ std::string FindTrailer(const CFileItem& item, KODI::REGEXP::RegExpCache* cache 
     strFile = URIUtils::AddFileToFolder(strParent, URIUtils::GetFileName(item.GetPath()));
   }
 
-  // no local trailer available for these
-  if (NETWORK::IsInternetStream(item) || URIUtils::IsUPnP(strFile) ||
-      URIUtils::IsBlurayPath(strFile) || item.IsLiveTV() || item.IsPlugin() || item.IsDVD())
-    return "";
+  if (URIUtils::IsBlurayPath(strFile))
+    strFile = URIUtils::GetDiscFile(strFile);
 
-  std::string strDir = URIUtils::GetDirectory(strFile);
-  CFileItemList items;
-  XFILE::CDirectory::GetDirectory(
-      strDir, items, CServiceBroker::GetFileExtensionProvider().GetVideoExtensions(),
-      XFILE::DIR_FLAG_READ_CACHE | XFILE::DIR_FLAG_NO_FILE_INFO | XFILE::DIR_FLAG_NO_FILE_DIRS);
-  URIUtils::RemoveExtension(strFile);
-  strFile += "-trailer";
-  std::string strFile3 = URIUtils::AddFileToFolder(strDir, "movie-trailer");
+  // A disc folder rip's trailer is beside BDMV/VIDEO_TS, named after the movie as its subtitles
+  // are, which skips a folder of the disc's own (disc 1)
+  std::string discFile;
+  if (URIUtils::IsOpticalMediaFile(strFile))
+  {
+    discFile = strFile;
+    std::string folder;
+    std::string name;
+    CUtil::GetVideoBasePathAndFileName(strFile, folder, name);
+    // The disc file's extension stands in for the name's, so a name with dots keeps them all
+    strFile = URIUtils::AddFileToFolder(folder, name + URIUtils::GetExtension(strFile));
+  }
+
+  // no local trailer available for these
+  if (NETWORK::IsInternetStream(item) || URIUtils::IsUPnP(strFile) || item.IsLiveTV() ||
+      item.IsPlugin() || item.IsDVD())
+    return "";
 
   // Precompile our REs
   std::vector<std::shared_ptr<CRegExp>> matchRegExps;
@@ -93,33 +103,71 @@ std::string FindTrailer(const CFileItem& item, KODI::REGEXP::RegExpCache* cache 
       matchRegExps.push_back(r);
   }
 
-  std::string strTrailer;
-  for (int i = 0; i < items.Size(); i++)
+  // movie-trailer is no particular video's, so only a movie with a folder of its own has it
+  const bool hasMovieTrailer{movieFolder || !discFile.empty()};
+  const auto findTrailerFor = [&strFile2, &matchRegExps, hasMovieTrailer](std::string strFile)
   {
-    std::string strCandidate = items[i]->GetPath();
-    URIUtils::RemoveExtension(strCandidate);
-    if (StringUtils::EqualsNoCase(strCandidate, strFile) ||
-        StringUtils::EqualsNoCase(strCandidate, strFile2) ||
-        StringUtils::EqualsNoCase(strCandidate, strFile3))
+    std::string strDir = URIUtils::GetDirectory(strFile);
+    CFileItemList items;
+    XFILE::CDirectory::GetDirectory(
+        strDir, items, CServiceBroker::GetFileExtensionProvider().GetVideoExtensions(),
+        XFILE::DIR_FLAG_READ_CACHE | XFILE::DIR_FLAG_NO_FILE_INFO | XFILE::DIR_FLAG_NO_FILE_DIRS);
+    URIUtils::RemoveExtension(strFile);
+    strFile += "-trailer";
+    const std::string strFile3{hasMovieTrailer ? URIUtils::AddFileToFolder(strDir, "movie-trailer")
+                                               : ""};
+
+    std::string strTrailer;
+    for (int i = 0; i < items.Size(); i++)
     {
-      strTrailer = items[i]->GetPath();
-      break;
-    }
-    else
-    {
-      for (auto& expr : matchRegExps)
+      std::string strCandidate = items[i]->GetPath();
+      URIUtils::RemoveExtension(strCandidate);
+      // Not even through a trailer expression matching it
+      if (!hasMovieTrailer &&
+          StringUtils::EqualsNoCase(URIUtils::GetFileName(strCandidate), "movie-trailer"))
+        continue;
+      if (StringUtils::EqualsNoCase(strCandidate, strFile) ||
+          StringUtils::EqualsNoCase(strCandidate, strFile2) ||
+          StringUtils::EqualsNoCase(strCandidate, strFile3))
       {
-        if (expr->RegFind(strCandidate) != -1)
+        strTrailer = items[i]->GetPath();
+        break;
+      }
+      else
+      {
+        for (auto& expr : matchRegExps)
         {
-          strTrailer = items[i]->GetPath();
-          i = items.Size();
-          break;
+          if (expr->RegFind(strCandidate) != -1)
+          {
+            strTrailer = items[i]->GetPath();
+            i = items.Size();
+            break;
+          }
         }
       }
     }
-  }
+    return strTrailer;
+  };
+
+  std::string strTrailer{findTrailerFor(strFile)};
+
+  //! @todo Up to v21 a disc folder rip's trailer was looked for inside BDMV/VIDEO_TS, as
+  //! index-trailer or movie-trailer. Deprecate in v23.
+  if (strTrailer.empty() && !discFile.empty())
+    strTrailer = findTrailerFor(discFile);
 
   return strTrailer;
+}
+
+bool HasMovieFolder(CVideoDatabase& database, const std::string& videoPath)
+{
+  // A playlist's path (bluray://.../BDMV/PLAYLIST/) is deeper than its disc's, so would be taken
+  // for a folder below the source's root
+  const std::string path{URIUtils::IsBlurayPath(videoPath) ? URIUtils::GetDiscFile(videoPath)
+                                                           : videoPath};
+  SScanSettings settings;
+  bool foundDirectly{false};
+  return database.GetScraperForPath(path, settings, foundDirectly) && settings.parent_name_root;
 }
 
 std::string GetOpticalMediaPath(const CFileItem& item)
@@ -371,5 +419,65 @@ std::shared_ptr<CFileItem> LoadVideoFilesFolderInfo(const CFileItem& folder)
     }
   }
   return loadedItem;
+}
+
+std::string NormaliseEditionName(const std::string& name)
+{
+  std::string apostropheless{name};
+  StringUtils::Replace(apostropheless, "\xE2\x80\x99", ""); // Right single quotation mark
+
+  std::string result{" "};
+  result.reserve(apostropheless.size() + 2);
+  for (const char c : apostropheless)
+  {
+    if (StringUtils::isasciialphanum(c) || static_cast<unsigned char>(c) >= 0x80)
+      result.push_back(c);
+    else if (c != '\'' && result.back() != ' ')
+      result.push_back(' ');
+  }
+  if (result.back() != ' ')
+    result.push_back(' ');
+
+  StringUtils::ToLower(result);
+  return result;
+}
+
+std::string FindEditionInName(const std::string& name, const std::vector<std::string>& editions)
+{
+  const std::string normalisedName{NormaliseEditionName(name)};
+
+  std::string match;
+  size_t matchLength{0};
+  for (const std::string& edition : editions)
+  {
+    const std::string normalisedEdition{NormaliseEditionName(edition)};
+
+    // A name that starts with an edition belongs to a movie whose title happens to be one, not to a
+    // version of some other movie. Longer matches win, so the shorter ones they contain are ignored
+    if (const size_t pos{normalisedName.find(normalisedEdition)};
+        pos != std::string::npos && pos > 0 && normalisedEdition.size() > matchLength)
+    {
+      match = edition;
+      matchLength = normalisedEdition.size();
+    }
+  }
+  return match;
+}
+
+bool FlagMainTitleToSave(CFileItem& item, const std::string& pathBeforePick)
+{
+  // An item already stored as a playlist keeps it, as the user may have chosen it
+  if (URIUtils::IsBlurayPath(pathBeforePick) || !URIUtils::IsBlurayPath(item.GetDynPath()) ||
+      !item.HasVideoInfoTag())
+    return false;
+
+  // Only a movie or episode in the library has a record to store as the playlist
+  const CVideoInfoTag* tag{item.GetVideoInfoTag()};
+  if ((tag->m_type != MediaTypeMovie && tag->m_type != MediaTypeEpisode) || tag->m_iDbId <= 0 ||
+      tag->m_iFileId <= 0)
+    return false;
+
+  item.SetProperty("new_playlist_path", true);
+  return true;
 }
 } // namespace KODI::VIDEO::UTILS

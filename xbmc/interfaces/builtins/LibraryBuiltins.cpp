@@ -11,6 +11,7 @@
 #include "GUIUserMessages.h"
 #include "MediaSource.h"
 #include "ServiceBroker.h"
+#include "addons/Scraper.h"
 #include "dialogs/GUIDialogFileBrowser.h"
 #include "dialogs/GUIDialogYesNo.h"
 #include "guilib/GUIComponent.h"
@@ -60,29 +61,17 @@ static int CleanLibrary(const std::vector<std::string>& params)
         if (!content.empty() || !directory.empty())
         {
           CVideoDatabase db;
-          std::set<std::string, std::less<>> contentPaths;
           if (db.Open())
-          {
-            if (!directory.empty())
-              contentPaths.insert(directory);
-            else
-              db.GetPaths(contentPaths);
-            for (const std::string& path : contentPaths)
-            {
-              if (db.GetContentForPath(path) == content)
-              {
-                paths.insert(db.GetPathId(path));
-                std::vector<std::pair<int, std::string>> sub;
-                if (db.GetSubPaths(path, sub))
-                {
-                  for (const auto& it : sub)
-                    paths.insert(it.first);
-                }
-              }
-            }
-          }
+            db.GetPathsForCleaning(directory, content, paths);
           if (paths.empty())
+          {
+            CLog::Log(LOGWARNING,
+                      "CleanLibrary: nothing to clean - '{}' does not resolve to any library path "
+                      "with content '{}'",
+                      directory.empty() ? "<library>" : directory,
+                      content.empty() ? "<any>" : content);
             return 0;
+          }
         }
 
         if (userInitiated)
@@ -365,7 +354,8 @@ static int RefreshArtist(const std::vector<std::string>& params)
   musicUrl.AddOption("artistid", params.front());
 
   // Start rescraping additional information for the given artist
-  CMusicLibraryQueue::GetInstance().StartArtistScan(musicUrl.ToString(), true);
+  CMusicLibraryQueue::GetInstance().StartScan(ADDON::ContentType::ARTISTS, musicUrl.ToString(),
+                                              true);
   return 0;
 }
 
@@ -386,7 +376,8 @@ static int RefreshAlbum(const std::vector<std::string>& params)
   musicUrl.AddOption("albumid", params.front());
 
   // Start rescraping additional information for the given album
-  CMusicLibraryQueue::GetInstance().StartAlbumScan(musicUrl.ToString(), true);
+  CMusicLibraryQueue::GetInstance().StartScan(ADDON::ContentType::ALBUMS, musicUrl.ToString(),
+                                              true);
   return 0;
 }
 
