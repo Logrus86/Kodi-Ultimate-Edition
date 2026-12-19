@@ -413,6 +413,30 @@
 					<font>font_flag</font>
 					<label>$INFO[ListItem.Rating(imdb)]</label>
 				</control>
+				<control type="group">
+					<visible>!String.IsEmpty(ListItem.Rating(kinopoisk))</visible>
+					<width>64</width>
+					<height>32</height>
+					<control type="image">
+						<width>64</width>
+						<height>32</height>
+						<texture colordiffuse="button_focus">lists/kinopoisk.png</texture>
+					</control>
+					<control type="image">
+						<width>64</width>
+						<height>32</height>
+						<texture>lists/kinopoisk-text.png</texture>
+					</control>
+				</control>
+				<control type="label">
+					<visible>!String.IsEmpty(ListItem.Rating(kinopoisk))</visible>
+					<left>-12</left>
+					<width>auto</width>
+					<height>32</height>
+					<aligny>center</aligny>
+					<font>font_flag</font>
+					<label>$INFO[ListItem.Rating(kinopoisk)]</label>
+				</control>
 			</control>
 			<control type="grouplist">
 				<visible>[Player.ShowInfo | Window.IsActive(fullscreeninfo)] + !Player.ChannelPreviewActive + Window.IsActive(fullscreenvideo)</visible>
