@@ -379,7 +379,7 @@ void CDSPlayer::LogTheSubtitleList()
     // Both, because a disc's own tracks carry only a language -- the GUI builds "English
     // (1/2)" out of that itself -- while a file carries a name and nothing else would say
     // which of several it is.
-    list += StringUtils::Format("{}:{}{}{}", i, info.language.IsValid() ? info.language.ToString() : "??",
+    list += StringUtils::Format("{}:{}{}{}", i, info.language.IsEmpty() ? "??" : info.language.AsBcp47(),
                                 info.name.empty() ? "" : " " + info.name,
                                 (count - i) <= files ? " <file>" : "");
   }
@@ -959,7 +959,7 @@ void CDSPlayer::GetAudioStreamInfo(int index, AudioStreamInfo& info) const
   {
     std::string language;
     CStreamsManager::Get()->GetAudioStreamLanguage(index, language);
-    info.language = KODI::LANGUAGE::CLanguageTag::Parse(language);
+    info.language = KODI::UTILS::CLanguageTag::Parse(language);
   }
   info.channels = (CStreamsManager::Get()) ? CStreamsManager::Get()->GetChannels(index) : 0;
   info.samplerate = (CStreamsManager::Get()) ? CStreamsManager::Get()->GetSampleRate(index) : 0;
@@ -2448,9 +2448,9 @@ void CDSPlayer::FlushRenderer()
   m_renderManager.Flush();
 }
 
-void CDSPlayer::SetRenderViewMode(int mode, float par, float shift, bool stretch)
+void CDSPlayer::SetRenderViewMode(int mode, float zoom, float par, float shift, bool stretch)
 {
-  m_processInfo->GetVideoSettingsLocked().SetViewMode(mode, par, shift, stretch);
+  m_processInfo->GetVideoSettingsLocked().SetViewMode(mode, zoom, par, shift, stretch);
   m_renderManager.SetVideoSettings(m_processInfo->GetVideoSettings());
   m_renderManager.SetViewMode(mode);
   if (UsingDS(DIRECTSHOW_RENDERER_MADVR))

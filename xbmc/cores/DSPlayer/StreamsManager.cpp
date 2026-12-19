@@ -35,7 +35,7 @@
 #include "FGFilter.h"
 #include "SComCli.h"
 #include "windowing/windows/WinSystemWin32DX.h"
-#include "language/Language.h"
+#include "LangInfo.h"
 #include "settings/MediaSettings.h"
 #include "Filters/RendererSettings.h"
 #include "Utils/URIUtils.h"
@@ -1153,7 +1153,7 @@ void CStreamsManager::GetSubtitleInfo(int iStream, SubtitleStreamInfo& strStream
     SubtitleManager->GetSubtitleName(iStream, strStreamName.name, strStreamLang);
     // The ISO language is needed by the GUI to resolve a readable language, otherwise
     // every subtitle ends up labelled "Unknown"
-    strStreamName.language = KODI::LANGUAGE::CLanguageTag::Parse(strStreamLang);
+    strStreamName.language = KODI::UTILS::CLanguageTag::Parse(strStreamLang);
     if (iStream >= 0 && iStream < static_cast<int>(SubtitleManager->GetSubtitles().size()))
       strStreamName.codecName = SubtitleCodecName(SubtitleManager->GetSubtitles()[iStream]->subtype);
     return;
@@ -1170,7 +1170,7 @@ void CStreamsManager::GetSubtitleInfo(int iStream, SubtitleStreamInfo& strStream
     if (i == iStream)
     {
       strStreamName.name = (*it)->displayname;
-      strStreamName.language = KODI::LANGUAGE::CLanguageTag::Parse((*it)->isolang);
+      strStreamName.language = KODI::UTILS::CLanguageTag::Parse((*it)->isolang);
       strStreamName.codecName = SubtitleCodecName((*it)->subtype);
       
     }
@@ -1549,7 +1549,7 @@ std::string SubtitleFilterStyleString(const std::string& existing)
   field[FONT_NAME] = fontFamily;
   field[FONT_SIZE] = asFloat(static_cast<double>(settings->GetFontSize()) * scale);
   field[CHAR_SET] =
-      asInt(CDSCharsetConverter::getCharsetIdByName(KODI::LANGUAGE::CLanguage::GetInstance().SubtitleCharset()));
+      asInt(CDSCharsetConverter::getCharsetIdByName(g_langInfo.GetSubtitleCharSet()));
 
   const KODI::SUBTITLES::FontStyle fontStyle = settings->GetFontStyle();
   field[FONT_WEIGHT] = asInt((fontStyle == KODI::SUBTITLES::FontStyle::BOLD ||
@@ -1733,7 +1733,7 @@ void CStreamsManager::ApplySubtitleStyle()
                     ? 1
                     : 0;
   lf.lfCharSet =
-      static_cast<BYTE>(CDSCharsetConverter::getCharsetIdByName(KODI::LANGUAGE::CLanguage::GetInstance().SubtitleCharset()));
+      static_cast<BYTE>(CDSCharsetConverter::getCharsetIdByName(g_langInfo.GetSubtitleCharSet()));
 
   // Kodi holds a colour as 0xAARRGGBB and Windows wants 0x00BBGGRR
   const KODI::UTILS::COLOR::Color fontColor = settings->GetFontColor();
@@ -1972,7 +1972,7 @@ void CStreamsManager::SubInterface(SelectSubType action)
           const std::string filterName = fileName;
           const ExternalStreamInfo external = CUtil::GetExternalStreamDetailsFromFilename(
               CDSFile::SubtitleNameBase(m_currentFile), fileName + ".srt");
-          fileName = external.language.In(KODI::LANGUAGE::CLanguageTag::ISO_639_2);
+          fileName = external.language.AsIso6392B();
 
           langName = ISOToLanguage(fileName);
           if (!langName.empty() && !fileName.empty())
@@ -2014,7 +2014,7 @@ void CStreamsManager::SelectBestAudio()
   {
     std::vector<std::string> codecs = StringUtils::Split(sPrefCodec, "|");
 
-    std::string sPrefLang = std::string{KODI::LANGUAGE::CLanguage::GetInstance().UI().Language()};
+    std::string sPrefLang = g_langInfo.GetLocale().GetLanguageCode();
 
     int i = 0;
     for (const auto &it : m_audioStreams)
@@ -2098,7 +2098,7 @@ void CStreamsManager::SelectBestSubtitle(const std::string &fileName /* ="" */)
           std::string sPref;
           if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(CSettings::SETTING_DSPLAYER_EXSUBTITLELANGUAGE) == "default")
           {
-            sPref = std::string{KODI::LANGUAGE::CLanguage::GetInstance().UI().Language()};
+            sPref = g_langInfo.GetLocale().GetLanguageCode();
             sPref = ProbeLangForLanguage(sPref.c_str());
           }
           else
@@ -2603,7 +2603,7 @@ void CSubtitleManager::Initialize()
   const double scale = 288.0 / 720.0;
 
   style.fontSize = static_cast<double>(settings->GetFontSize()) * scale;
-  style.charSet = CDSCharsetConverter::getCharsetIdByName(KODI::LANGUAGE::CLanguage::GetInstance().SubtitleCharset());
+  style.charSet = CDSCharsetConverter::getCharsetIdByName(g_langInfo.GetSubtitleCharSet());
 
   const KODI::SUBTITLES::FontStyle fontStyle = settings->GetFontStyle();
   style.fontWeight = (fontStyle == KODI::SUBTITLES::FontStyle::BOLD ||
