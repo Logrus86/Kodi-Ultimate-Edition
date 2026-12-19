@@ -8383,12 +8383,40 @@ bool CVideoDatabase::GetMoviesByWhere(const std::string& strBaseDir, const Filte
     // get data from returned rows
     items.Reserve(results.size());
     const query_data &data = m_pDS->get_result_set().records;
+
+    // A movie of a list comes with its default rating only. Load the others in one query, for
+    // skins that show a rating of a given type.
+    std::map<int, RatingMap> ratings;
+    if (!(getDetails & VideoDbDetailsRating))
+    {
+      std::vector<std::string> ids;
+      ids.reserve(results.size());
+      for (const auto& i : results)
+        ids.emplace_back(
+            data.at(static_cast<unsigned int>(i.at(Field::ROW).asInteger()))->at(0).get_asString());
+      m_pDS2->query(PrepareSQL("SELECT media_id, rating_type, rating, votes FROM rating "
+                               "WHERE media_type = '%s' AND media_id IN (%s)",
+                               MediaTypeMovie, StringUtils::Join(ids, ",").c_str()));
+      while (!m_pDS2->eof())
+      {
+        ratings[m_pDS2->fv(0).get_asInt()][m_pDS2->fv(1).get_asString()] =
+            CRating(m_pDS2->fv(2).get_asFloat(), m_pDS2->fv(3).get_asInt());
+        m_pDS2->next();
+      }
+      m_pDS2->close();
+    }
+
     for (const auto &i : results)
     {
       const auto targetRow = static_cast<unsigned int>(i.at(Field::ROW).asInteger());
       const dbiplus::sql_record* const record = data.at(targetRow);
 
       CVideoInfoTag movie = GetDetailsForMovie(record, getDetails);
+      if (const auto it = ratings.find(movie.m_iDbId); it != ratings.end())
+      {
+        for (const auto& [type, rating] : it->second)
+          movie.SetRating(rating, type);
+      }
       if (m_profileManager.GetMasterProfile().getLockMode() == LockMode::EVERYONE ||
           g_passwordManager.bMasterUser ||
           g_passwordManager.IsDatabasePathUnlocked(
